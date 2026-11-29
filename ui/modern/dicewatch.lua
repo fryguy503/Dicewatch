@@ -1125,7 +1125,8 @@ ui.window(incoming_window, function()
   local x, y, _, previous_height = ui.FindWindowRect(incoming_window)
   local lowest = math.max(0, (io.height or 720) - math.min(previous_height or height_limit, height_limit) - 12)
   if not x then
-    ui.SetNextWindowPos(math.min(24 * scale, rightmost), math.min(72 * scale, lowest), ui.Cond.FirstUseEver)
+    -- Leave room at the left for the stock Item Display.
+    ui.SetNextWindowPos(math.min(420 * scale, rightmost), math.min(72 * scale, lowest), ui.Cond.FirstUseEver)
   elseif x < 0 or x > rightmost or y < 0 or y > lowest then
     ui.SetNextWindowPos(math.max(0, math.min(x, rightmost)), math.max(0, math.min(y, lowest)), ui.Cond.Always)
   end
