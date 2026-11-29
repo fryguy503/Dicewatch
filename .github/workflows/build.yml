@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  HAILSTONE_SDK_REVISION: 3ddd5c61c89429efedc9c8b2a4c3cc404b731834
+  HAILSTONE_PACKAGER_REVISION: 61b70de5c2bdb04da193ef503e0a07f37722c696
 
 jobs:
   native:
@@ -77,7 +77,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: projecthailstone/hailstone-client
-          ref: ${{ env.HAILSTONE_SDK_REVISION }}
+          ref: ${{ env.HAILSTONE_PACKAGER_REVISION }}
           path: sdk-source
           persist-credentials: false
           sparse-checkout: tools/make_addon.py
@@ -95,6 +95,7 @@ jobs:
             --name dicewatch --kind plugin --version "$version" --min-client 0.7.2-beta \
             --author Fryguy --description 'Track named loot rolls in multiple ranges with independent timers.' \
             --caps read,commands,ui,packets,chat \
+            --required-tlos none --suggested-tlos none \
             --platform windows-x64=platforms/dicewatch-stage-windows-x64 \
             --platform linux-x64=platforms/dicewatch-stage-linux-x64 \
             --platform macos-arm64=platforms/dicewatch-stage-macos-arm64 \
