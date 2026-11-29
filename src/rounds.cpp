@@ -245,12 +245,15 @@ bool Tracker::ingest(std::string_view player, Range range, int value, Time now) 
         return candidate.open() && candidate.spec.range == range;
     });
     if (round == rounds_.end() || now < round->started_at) return false;
+    auto& rolls = round->rolls;
+    if (std::any_of(rolls.begin(), rolls.end(), [&](const Roll& entry) {
+            return entry.status == RollStatus::Passed && same_player(entry.player, player);
+        })) return false;
     if (round->rolls.size() >= max_rolls_per_round) {
         if (round->dropped_rolls < std::numeric_limits<std::size_t>::max()) ++round->dropped_rolls;
         return false;
     }
 
-    auto& rolls = round->rolls;
     const auto previous = std::find_if(rolls.begin(), rolls.end(), [&](const Roll& entry) {
         return entry.status == RollStatus::Counted && same_player(entry.player, player);
     });
@@ -265,6 +268,22 @@ bool Tracker::ingest(std::string_view player, Range range, int value, Time now) 
     rolls.push_back({std::string(player), value, now, replace ? RollStatus::Counted : RollStatus::Duplicate});
     if (replace) rolls[index].status = RollStatus::Replaced;
     return true;
+}
+
+bool Tracker::withdraw(RoundId id, std::string_view player, Time now) {
+    tick(now);
+    auto round = std::find_if(rounds_.begin(), rounds_.end(), [id](const Round& candidate) {
+        return candidate.id == id && candidate.open();
+    });
+    if (round == rounds_.end() || now < round->started_at) return false;
+    for (auto& roll : round->rolls) {
+        if ((roll.status == RollStatus::Counted || roll.status == RollStatus::Passed) &&
+            same_player(roll.player, player)) {
+            roll.status = RollStatus::Passed;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool Tracker::end(RoundId id, Time now) {

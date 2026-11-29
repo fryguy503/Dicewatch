@@ -1,4 +1,5 @@
 #include "hailstone_plugin.h"
+#include "incoming_protocol.hpp"
 
 #include <algorithm>
 #include <array>
@@ -292,6 +293,158 @@ void dispatch(std::array<std::uint8_t, 76> payload, int stream = HAILSTONE_STREA
 std::string stock_item_link(std::string_view label = "Greaves of the Vale") {
     // Tag code, five-character item ID and the remaining fixed-width hexadecimal fields.
     return std::string(1, '\x12') + "001BCD" + std::string(50, '0') + std::string(label) + '\x12';
+}
+
+void channel(std::string_view sender, std::string_view target, std::uint8_t id, std::string_view text,
+             int direction = HAILSTONE_IN) {
+    std::string payload(sender);
+    payload += '\0';
+    payload += target;
+    payload += '\0';
+    const auto header = payload.size();
+    payload.append(21, '\0');
+    payload[header + 8] = static_cast<char>(id);
+    payload += text;
+    payload.append(16, '\0'); // The text terminator and RoF2's reserved trailer.
+    HailstonePacket packet{dicewatch::channel_message_opcode, reinterpret_cast<std::uint8_t*>(payload.data()), payload.size()};
+    const auto original = payload;
+    CHECK(OnPacket(HAILSTONE_STREAM_ZONE, direction, &packet) == 0);
+    CHECK(packet.size == payload.size() && payload == original);
+}
+
+void incoming_participant_round() {
+    using namespace dicewatch;
+    TestProfile profile;
+    FakeHost fake(profile.directory);
+    fake.capabilities |= HAILSTONE_CAP_CHAT;
+    fake.initialize();
+
+    Tracker organizer;
+    const auto now = Clock::now();
+    Settings settings;
+    settings.duration_seconds = 30;
+    const std::string token = "1234567890abcdef12345678";
+    const std::string second_token = "1234567890abcdef12345679";
+    const auto item = stock_item_link();
+    const auto opened = organizer.start(*parse_itemroll("200-1000 " + item).spec, settings, now);
+    CHECK(opened.id != 0);
+    const auto notice = incoming_opening_announcement(*organizer.find(opened.id), token);
+    const auto rows = [&]() { return fake.value("action", {std::string("incoming")}).at("rounds").items; };
+    const auto update = [&](std::uint64_t revision, int seconds, int value, std::string leader, bool tied,
+                            std::string_view sender = "Wren", std::uint8_t lane = 15) {
+        const auto message = incoming_update_text({token, revision, seconds, value, std::move(leader), tied});
+        CHECK(message.has_value());
+        channel(sender, {}, lane, *message);
+    };
+    channel("Trust", {}, 15, notice.with_item_link);
+    channel("Wren", {}, 15, notice.with_item_link, HAILSTONE_OUT);
+    CHECK(rows().empty());
+    channel("Wren", {}, 15, notice.with_item_link);
+    const auto first = rows().front();
+    const auto id = first.integer("id");
+    CHECK(first.string("label") == "Greaves of the Vale" && first.string("host") == "Wren");
+    CHECK(first.string("item_tag") == item.substr(1, item.size() - 2));
+    CHECK(first.string("channel") == "Raid say" && first.integer("time_left") > 0 && first.integer("time_left") <= 30);
+    CHECK(first.boolean("can_roll") && !first.boolean("can_pass") && !fake.model().boolean("open"));
+    channel("wren", {}, 15, notice.with_item_link);
+    CHECK(rows().size() == 1 && rows().front().integer("id") == id);
+
+    CHECK(fake.value("action", {std::string("incoming_roll"), id}).boolean("ok"));
+    CHECK(!fake.value("action", {std::string("incoming_roll"), id}).boolean("ok"));
+    CHECK(fake.sent_commands.size() == 1 && fake.sent_commands[0] == "/random 200 1000");
+    CHECK(rows().front().string("state") == "rolling");
+    channel("Fenwick", {}, 15, incoming_opening_announcement(*organizer.find(opened.id), second_token).plain);
+    CHECK(rows().size() == 2 && !rows().back().boolean("can_roll"));
+    dispatch(reply(0, 1000, 777, "Trust"));
+    CHECK(rows().front().integer("value") == -1);
+    dispatch(reply(200, 1000, 847, "Trust"));
+    CHECK(rows().front().integer("value") == 847 && rows().front().boolean("can_pass"));
+    CHECK(rows().back().integer("value") == -1);
+    update(1, 29, 847, "Trust", false);
+    CHECK(rows().front().string("standing") == "leading");
+    CHECK(rows().front().string("highest_player") == "You");
+    update(2, 29, 847, "Trust", true);
+    CHECK(rows().front().string("standing") == "tied");
+    update(3, 29, 926, "Other", false, "Wrong");
+    update(3, 29, 926, "Other", false, "Wren", 2);
+    CHECK(rows().front().string("standing") == "tied");
+    update(3, 29, 926, "Other", false);
+    update(2, 30, 847, "Trust", true);
+    CHECK(rows().front().string("standing") == "behind");
+    CHECK(rows().front().integer("highest") == 926);
+
+    fake.capabilities &= ~HAILSTONE_CAP_CHAT;
+    CHECK(!rows().front().boolean("can_pass"));
+    CHECK(!fake.value("action", {std::string("incoming_pass"), id}).boolean("ok"));
+    fake.capabilities |= HAILSTONE_CAP_CHAT;
+    CHECK(fake.value("action", {std::string("incoming_pass"), id}).boolean("ok"));
+    CHECK(!fake.value("action", {std::string("incoming_pass"), id}).boolean("ok"));
+    CHECK(fake.sent_commands.back() == *incoming_pass_command("Wren", {token, IncomingPassKind::Request}));
+    const auto accept = *incoming_pass_reply_text("Trust", {token, IncomingPassKind::Accepted});
+    channel("Fenwick", {}, 15, accept);
+    channel("Wren", {}, 15, *incoming_pass_reply_text("Vael", {token, IncomingPassKind::Accepted}));
+    CHECK(rows().front().string("state") == "passing");
+    channel("Wren", {}, 15, accept);
+    CHECK(rows().front().string("state") == "passed" && rows().front().integer("value") == 847);
+    update(4, 0, 926, "Other", false);
+    channel("Wren", {}, 15, notice.with_item_link);
+    CHECK(!rows().front().boolean("open") && rows().size() == 2);
+    CHECK(rows().back().boolean("can_roll"));
+
+    channel("Fenwick", {}, 2, "Loot roll open for Old Staff. Use /random 500. Lowest roll wins.");
+    CHECK(rows().back().boolean("can_roll") && rows().back().string("order") == "low");
+    dispatch(reply(0, 500, 16, "Trust"));
+    dispatch(reply(0, 500, 27, "Wren"));
+    CHECK(rows().back().string("standing") == "leading" && !rows().back().boolean("can_pass"));
+    dispatch(reply(0, 500, 9, "Other"));
+    CHECK(rows().back().string("standing") == "behind" && !rows().back().boolean("can_roll"));
+    fake.shutdown();
+}
+
+void incoming_host_withdrawal() {
+    using namespace dicewatch;
+    TestProfile profile;
+    FakeHost fake(profile.directory);
+    fake.capabilities |= HAILSTONE_CAP_CHAT;
+    fake.in_raid = true;
+    fake.initialize();
+    fake.command("/dicewatch");
+    CHECK(fake.value("action", {std::string("announcements"), std::string("send"), std::string("raid"),
+                                std::string("off"), std::string("say")}).boolean("ok"));
+    fake.command("/itemroll", "500 " + stock_item_link());
+    const auto opening = parse_incoming_opening(std::string_view(fake.sent_commands.at(0)).substr(6));
+    CHECK(opening && !opening->token.empty() && opening->spec.item);
+    const auto request = incoming_pass_command("Trust", {opening->token, IncomingPassKind::Request});
+    CHECK(request);
+    const auto body = std::string_view(*request).substr(std::string_view("/tell Trust ").size());
+    dispatch(reply(0, 500, 469, "Wren"));
+    dispatch(reply(0, 500, 218, "Vael"));
+    channel("Wren", "SomeoneElse", 7, body);
+    channel("Wren", "Trust", 14, body);
+    CHECK(fake.model().at("current").at("ranked").items.size() == 2);
+    channel("wren", "TRUST", 7, body);
+    CHECK(fake.model().at("current").at("ranked").items.size() == 1);
+    dispatch(reply(0, 500, 499, "Wren"));
+    CHECK(fake.model().at("current").at("ranked").items.front().string("player") == "Vael");
+    CHECK(fake.model().at("current").at("log").items.back().string("status") == "Passed");
+    OnPulse();
+    CHECK(fake.sent_commands.size() == 2 && fake.sent_commands.back().find("/rsay ") == 0);
+    const auto response = parse_incoming_pass_reply(std::string_view(fake.sent_commands.back()).substr(6));
+    CHECK(response && response->pass.kind == IncomingPassKind::Accepted && response->recipient == "wren");
+    fake.action({std::string("end"), fake.model().integer("selected")});
+    const auto key = fake.model().at("current").string("key");
+    std::this_thread::sleep_for(std::chrono::milliseconds(690));
+    OnPulse();
+    const auto final = parse_incoming_update(std::string_view(fake.sent_commands.back()).substr(6));
+    CHECK(final && final->seconds == 0 && final->leader_value == 218 && final->leader == "Vael");
+    fake.shutdown();
+
+    fake.initialize();
+    fake.command("/dicewatch");
+    const auto ledger = fake.value("ledger", {key}).at("selected");
+    CHECK(ledger.at("ranked").items.front().string("player") == "Vael");
+    CHECK(ledger.at("log").items.back().string("status") == "Passed");
+    fake.shutdown();
 }
 
 void commands_roll_packets_and_ui() {
@@ -614,7 +767,7 @@ void linked_announcement_delivery() {
     const auto tag = stock_item_link();
     fake.command("/itemroll", "500 " + tag);
     CHECK(fake.sent_commands.size() == 1);
-    CHECK(fake.sent_commands.front() == "/say Loot roll open for " + tag + ". Use /random 500. Highest roll wins.");
+    CHECK(fake.sent_commands.front().find("/say Loot roll open for " + tag + ". Use /random 500. Highest roll wins. [DW1 ") == 0);
     CHECK(fake.model().at("announcement").string("message") ==
           "Loot roll open for Greaves of the Vale. Use /random 500. Highest roll wins.");
 
@@ -630,7 +783,7 @@ void linked_announcement_delivery() {
 
     fake.command("/itemroll", "500 " + stock_item_link("Greaves; ${Target.Name}"));
     CHECK(fake.sent_commands.size() == 3);
-    CHECK(fake.sent_commands.back() == "/say Loot roll open for Greaves, $ {Target.Name}. Use /random 500. Highest roll wins.");
+    CHECK(fake.sent_commands.back().find("/say Loot roll open for Greaves, $ {Target.Name}. Use /random 500. Highest roll wins. [DW1 ") == 0);
     CHECK(fake.model().at("announcement").string("kind") == "sent");
 
     CHECK(fake.value("action", {std::string("announcements"), std::string("copy"), std::string("say"),
@@ -653,6 +806,8 @@ int main() {
         loot_ledger_survives_relog();
         announcement_settings_and_delivery();
         linked_announcement_delivery();
+        incoming_participant_round();
+        incoming_host_withdrawal();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return EXIT_FAILURE;

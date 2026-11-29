@@ -33,7 +33,7 @@ struct Range {
 
 enum class DuplicatePolicy { First, Best, Last };
 enum class WinnerOrder { High, Low };
-enum class RollStatus { Counted, Duplicate, Replaced };
+enum class RollStatus { Counted, Duplicate, Replaced, Passed };
 enum class EndReason { Manual, Timed };
 
 struct Settings {
@@ -102,6 +102,7 @@ class Tracker {
 public:
     [[nodiscard]] StartResult start(RoundSpec spec, Settings settings, Time now);
     [[nodiscard]] bool ingest(std::string_view player, Range range, int value, Time now);
+    [[nodiscard]] bool withdraw(RoundId id, std::string_view player, Time now);
     [[nodiscard]] bool end(RoundId id, Time now);
     [[nodiscard]] bool set_timer(RoundId id, int seconds, Time now);
     void tick(Time now);

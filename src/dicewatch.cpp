@@ -1,5 +1,6 @@
 #include "announcements.hpp"
 #include "clipboard.hpp"
+#include "incoming_protocol.hpp"
 #include "ledger.hpp"
 #include "raid_summary.hpp"
 #include "rounds.hpp"
@@ -35,6 +36,69 @@ constexpr std::size_t command_size = 512;
 enum class View { Ranked, Log, Both };
 enum class AnnouncementEvent { Opened, Awarded };
 enum class NoticeKind { Submitted, Copied, Blocked };
+enum class Participation { Ready, Rolling, Unconfirmed, Rolled, Passing, Passed };
+
+constexpr std::size_t max_incoming_rounds = 24;
+constexpr std::size_t max_seen_openings = 256;
+constexpr auto reply_wait = std::chrono::seconds(8);
+constexpr auto keep_closed = std::chrono::minutes(2);
+constexpr auto notice_lifetime = std::chrono::hours(2);
+constexpr auto update_interval = std::chrono::milliseconds(650);
+
+struct Leader {
+    int value = -1;
+    std::string player;
+    bool tied = false;
+
+    bool operator==(const Leader& other) const {
+        return value == other.value && player == other.player && tied == other.tied;
+    }
+};
+
+struct IncomingRound {
+    RoundId id = 0;
+    IncomingOpening notice;
+    std::string organizer;
+    AnnouncementChannel channel;
+    Time stale_at;
+    std::optional<Time> deadline;
+    std::optional<Time> closed_at;
+    std::uint64_t revision = 0;
+    Leader leader;
+    std::vector<std::string> legacy_rollers;
+    Participation participation = Participation::Ready;
+    int value = -1;
+    Time waiting_until;
+    bool host_closed = false;
+    bool pass_requested = false;
+    std::string feedback;
+
+    bool open(Time now) const {
+        return !host_closed && now < stale_at && (!deadline || now < *deadline);
+    }
+};
+
+struct ObservedOpening {
+    std::string organizer;
+    std::string token;
+    Time forget_at;
+};
+
+struct HostedRound {
+    RoundId id;
+    std::string token;
+    AnnouncementChannel channel;
+    Leader leader;
+    std::uint64_t revision = 0;
+    bool dirty = false;
+    bool timer_changed = false;
+};
+
+struct PassResponse {
+    std::string command;
+    Time expires;
+    AnnouncementChannel channel;
+};
 
 struct Preferences {
     Settings defaults;
@@ -53,6 +117,11 @@ struct AnnouncementNotice {
 
 struct Runtime {
     Tracker tracker;
+    std::vector<IncomingRound> incoming;
+    std::vector<ObservedOpening> seen_openings;
+    std::vector<HostedRound> hosted;
+    std::vector<PassResponse> pass_responses;
+    Time next_update;
     Preferences preferences;
     std::filesystem::path profile;
     std::string character;
@@ -84,6 +153,8 @@ bool model_registered = false;
 bool action_registered = false;
 bool ledger_registered = false;
 bool report_registered = false;
+RoundId next_incoming_id = 1;
+std::uint64_t incoming_revision = 0;
 
 std::optional<std::string_view> bounded_text(const char* text, std::size_t max) {
     if (!text) return std::nullopt;
@@ -205,7 +276,14 @@ const char* chat_unavailable(AnnouncementChannel channel) {
     return "Choose a chat channel. The message is ready to copy.";
 }
 
-void announce(AnnouncementEvent event, AnnouncementText message) {
+std::string round_token(RoundId id) {
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string token = state.session.substr(0, 16) + std::string(8, '0');
+    for (std::size_t index = token.size(); index > 16; id >>= 4) token[--index] = hex[id & 0x0f];
+    return token;
+}
+
+void announce(AnnouncementEvent event, AnnouncementText message, const Round* opened = nullptr) {
     const auto& settings = state.preferences.announcements;
     const auto mode = event == AnnouncementEvent::Opened ? settings.start_mode : settings.award_mode;
     if (mode == AnnouncementMode::Off || message.plain.empty()) return;
@@ -223,7 +301,16 @@ void announce(AnnouncementEvent event, AnnouncementText message) {
         if (const auto* error = chat_unavailable(channel)) {
             result.status = error;
         } else {
-            auto command = chat_command(channel, message.with_item_link);
+            std::optional<std::string> command;
+            if (opened && opened->id <= std::numeric_limits<std::uint32_t>::max() &&
+                !state.session.empty() && state.hosted.size() < max_round_slots + max_history_rounds) {
+                const auto token = round_token(opened->id);
+                const auto synchronized = incoming_opening_announcement(*opened, token);
+                command = chat_command(channel, synchronized.with_item_link);
+                if (!command) command = chat_command(channel, synchronized.plain);
+                if (command) state.hosted.push_back({opened->id, token, channel, {}});
+            }
+            if (!command) command = chat_command(channel, message.with_item_link);
             if (!command) command = chat_command(channel, result.message);
             if (command) {
                 host->do_command(host->host, command->c_str());
@@ -235,6 +322,253 @@ void announce(AnnouncementEvent event, AnnouncementText message) {
         }
     }
     state.announcement = std::move(result);
+}
+
+bool same_character(std::string_view a, std::string_view b) {
+    const auto fold = [](char ch) { return ch >= 'A' && ch <= 'Z' ? ch - 'A' + 'a' : ch; };
+    return a.size() == b.size() &&
+        std::equal(a.begin(), a.end(), b.begin(), [&](char x, char y) { return fold(x) == fold(y); });
+}
+
+void tick_incoming(Time now) {
+    for (auto& round : state.incoming) {
+        if (now >= round.waiting_until) {
+            if (round.participation == Participation::Rolling) {
+                round.participation = Participation::Unconfirmed;
+                round.feedback = "No roll reply received. This roll stays locked.";
+            } else if (round.participation == Participation::Passing) {
+                round.participation = Participation::Rolled;
+                round.feedback = "Pass was not confirmed. You can retry while the round is open.";
+            }
+        }
+        if (!round.open(now) && !round.closed_at) round.closed_at = now;
+    }
+    state.incoming.erase(std::remove_if(state.incoming.begin(), state.incoming.end(), [now](const IncomingRound& round) {
+        return round.closed_at && now - *round.closed_at >= keep_closed;
+    }), state.incoming.end());
+    state.seen_openings.erase(std::remove_if(state.seen_openings.begin(), state.seen_openings.end(),
+        [now](const ObservedOpening& seen) { return now >= seen.forget_at; }), state.seen_openings.end());
+}
+
+const Round* find_hosted_source(RoundId id) {
+    if (const auto* round = state.tracker.find(id)) return round;
+    const auto& history = state.tracker.history();
+    const auto previous = std::find_if(history.begin(), history.end(), [id](const Round& round) {
+        return round.id == id;
+    });
+    return previous == history.end() ? nullptr : &*previous;
+}
+
+void flush_updates(Time now) {
+    if (now < state.next_update || !ready() || !chat_allowed()) return;
+    state.pass_responses.erase(std::remove_if(state.pass_responses.begin(), state.pass_responses.end(),
+        [now](const PassResponse& response) { return now >= response.expires; }), state.pass_responses.end());
+    const auto response = std::find_if(state.pass_responses.begin(), state.pass_responses.end(),
+        [](const PassResponse& queued) { return !chat_unavailable(queued.channel); });
+    if (response != state.pass_responses.end()) {
+        auto command = std::move(response->command);
+        state.pass_responses.erase(response);
+        state.next_update = now + update_interval;
+        host->do_command(host->host, command.c_str());
+        return;
+    }
+
+    for (auto it = state.hosted.begin(); it != state.hosted.end();) {
+        const auto* round = find_hosted_source(it->id);
+        if (!round) {
+            it = state.hosted.erase(it);
+            continue;
+        }
+        if ((round->open() && !it->dirty && !it->timer_changed) || chat_unavailable(it->channel)) {
+            ++it;
+            continue;
+        }
+        Leader leader;
+        const auto ranked = round->standings();
+        if (!ranked.empty()) {
+            const auto& first = ranked.front();
+            leader = {first.value, valid_chat_player(first.player) ? first.player : std::string{},
+                      ranked.size() > 1 && ranked[1].rank == 1};
+        }
+        it->dirty = false;
+        if (round->open() && !it->timer_changed && leader == it->leader) {
+            ++it;
+            continue;
+        }
+        const auto remaining = round->open() ? round->remaining_seconds(now).value_or(-1) : 0;
+        const auto text = incoming_update_text({it->token, it->revision + 1, remaining, leader.value, leader.player, leader.tied});
+        const auto command = text ? chat_command(it->channel, *text) : std::nullopt;
+        if (command) {
+            it->leader = std::move(leader);
+            ++it->revision;
+            it->timer_changed = false;
+            if (!round->open()) state.hosted.erase(it);
+            state.next_update = now + update_interval;
+            host->do_command(host->host, command->c_str());
+            return;
+        }
+        if (!round->open()) it = state.hosted.erase(it);
+        else {
+            it->timer_changed = false;
+            ++it;
+        }
+    }
+}
+
+void receive_opening(IncomingOpening notice, std::string_view sender, AnnouncementChannel channel, Time now) {
+    tick_incoming(now);
+    const auto same_notice = [&](const IncomingRound& round) {
+        if (!same_character(round.organizer, sender)) return false;
+        if (!notice.token.empty()) return round.notice.token == notice.token;
+        return round.notice.token.empty() && round.channel == channel && round.open(now) &&
+            round.notice.spec.range == notice.spec.range && round.notice.spec.label == notice.spec.label;
+    };
+    if (std::any_of(state.incoming.begin(), state.incoming.end(), same_notice)) return;
+    if (!notice.token.empty() && std::any_of(state.seen_openings.begin(), state.seen_openings.end(),
+            [&](const ObservedOpening& seen) {
+                return seen.token == notice.token && same_character(seen.organizer, sender);
+            })) return;
+
+    if (state.incoming.size() >= max_incoming_rounds) {
+        const auto closed = std::find_if(state.incoming.begin(), state.incoming.end(), [now](const IncomingRound& round) {
+            return !round.open(now);
+        });
+        if (closed == state.incoming.end()) return;
+        state.incoming.erase(closed);
+    }
+
+    if (!notice.token.empty()) {
+        if (state.seen_openings.size() == max_seen_openings) state.seen_openings.erase(state.seen_openings.begin());
+        state.seen_openings.push_back({std::string(sender), notice.token, now + notice_lifetime + keep_closed});
+    }
+    IncomingRound round{};
+    round.id = next_incoming_id++;
+    round.notice = std::move(notice);
+    round.organizer = sender;
+    round.channel = channel;
+    round.stale_at = now + notice_lifetime;
+    if (round.notice.duration_seconds > 0) round.deadline = now + std::chrono::seconds(round.notice.duration_seconds);
+    state.incoming.push_back(std::move(round));
+    ++incoming_revision;
+}
+
+void receive_update(const IncomingUpdate& update, std::string_view sender, AnnouncementChannel channel, Time now) {
+    for (auto& round : state.incoming) {
+        if (round.notice.token != update.token || round.channel != channel || !same_character(round.organizer, sender) ||
+            round.host_closed || update.revision <= round.revision) continue;
+        const auto range = round.notice.spec.range;
+        if (update.leader_value != -1 && (update.leader_value < range.low || update.leader_value > range.high)) return;
+        round.revision = update.revision;
+        round.leader = {update.leader_value, update.leader, update.tied};
+        round.host_closed = update.seconds == 0;
+        round.stale_at = now + notice_lifetime;
+        round.deadline = update.seconds > 0 ? std::optional<Time>(now + std::chrono::seconds(update.seconds)) : std::nullopt;
+        if (round.host_closed) round.closed_at = now;
+        else round.closed_at.reset();
+        return;
+    }
+}
+
+void receive_pass_request(const IncomingPass& pass, std::string_view sender, Time now) {
+    const auto hosted = std::find_if(state.hosted.begin(), state.hosted.end(), [&](const HostedRound& round) {
+        return round.token == pass.token;
+    });
+    if (hosted == state.hosted.end() || chat_unavailable(hosted->channel) ||
+        state.pass_responses.size() >= 2 * max_incoming_rounds) return;
+
+    const bool accepted = state.tracker.withdraw(hosted->id, sender, now);
+    if (accepted) hosted->dirty = true;
+    const auto response = incoming_pass_reply_text(sender,
+        {pass.token, accepted ? IncomingPassKind::Accepted : IncomingPassKind::Denied});
+    const auto command = response ? chat_command(hosted->channel, *response) : std::nullopt;
+    if (command && std::none_of(state.pass_responses.begin(), state.pass_responses.end(),
+                                 [&](const PassResponse& queued) { return queued.command == *command; })) {
+        state.pass_responses.push_back({*command, now + reply_wait + keep_closed, hosted->channel});
+    }
+}
+
+void receive_pass_reply(const IncomingPassReply& reply, std::string_view sender, AnnouncementChannel channel) {
+    if (!same_character(reply.recipient, state.character)) return;
+    const auto& pass = reply.pass;
+    for (auto& round : state.incoming) {
+        if (round.notice.token != pass.token || round.channel != channel || !same_character(round.organizer, sender) ||
+            !round.pass_requested || round.participation == Participation::Passed) continue;
+        if (pass.kind == IncomingPassKind::Accepted) {
+            round.participation = Participation::Passed;
+            if (same_character(round.leader.player, state.character)) round.leader = {};
+            round.feedback.clear();
+        } else {
+            round.participation = Participation::Rolled;
+            round.feedback = "Organizer could not withdraw your roll.";
+        }
+        return;
+    }
+}
+
+bool same_range_is_hosted(Range range, Time now) {
+    return std::any_of(state.tracker.rounds().begin(), state.tracker.rounds().end(), [=](const Round& round) {
+        return round.open() && (!round.deadline || now < *round.deadline) && round.spec.range == range;
+    });
+}
+
+bool range_is_shared(const IncomingRound& row, Time now) {
+    return same_range_is_hosted(row.notice.spec.range, now) ||
+        std::any_of(state.incoming.begin(), state.incoming.end(), [&](const IncomingRound& round) {
+            const bool awaiting = round.participation == Participation::Rolling && now < round.waiting_until;
+            return round.id != row.id && round.notice.spec.range == row.notice.spec.range && (round.open(now) || awaiting);
+        });
+}
+
+void receive_roll(std::string_view name, Range range, int value, Time now) {
+    if (!valid_chat_player(name)) return;
+    const bool self = same_character(name, state.character);
+    IncomingRound* match = nullptr;
+    if (self) {
+        // An outstanding click retains its range even if another organizer announces it before the reply arrives.
+        const auto pending = std::find_if(state.incoming.begin(), state.incoming.end(), [&](const IncomingRound& round) {
+            return round.participation == Participation::Rolling && now < round.waiting_until &&
+                round.notice.spec.range == range;
+        });
+        if (pending != state.incoming.end()) match = &*pending;
+    }
+    if (!match) {
+        const auto visible = std::find_if(state.incoming.begin(), state.incoming.end(), [&](const IncomingRound& round) {
+            return round.open(now) && round.notice.spec.range == range;
+        });
+        if (visible == state.incoming.end() || range_is_shared(*visible, now)) return;
+        match = &*visible;
+    }
+    if (self && (match->participation == Participation::Ready || match->participation == Participation::Rolling ||
+                 match->participation == Participation::Unconfirmed)) {
+        match->value = value;
+        match->participation = Participation::Rolled;
+        match->feedback.clear();
+    }
+    if (!match->notice.token.empty() || match->legacy_rollers.size() >= max_rolls_per_round ||
+        std::any_of(match->legacy_rollers.begin(), match->legacy_rollers.end(), [&](const std::string& previous) {
+            return same_character(name, previous);
+        })) return;
+    match->legacy_rollers.emplace_back(name);
+    const bool better = match->notice.order == WinnerOrder::High ? value > match->leader.value : value < match->leader.value;
+    if (match->leader.value < 0 || better) match->leader = {value, std::string(name), false};
+    else if (match->leader.value == value) match->leader.tied = true;
+}
+
+void receive_chat(const ChannelMessageView& message, Time now) {
+    if (!valid_chat_player(message.sender) || same_character(message.sender, state.character)) return;
+    const auto channel = notice_channel(message.channel);
+    if (channel) {
+        if (auto notice = parse_incoming_opening(message.body)) {
+            receive_opening(std::move(*notice), message.sender, *channel, now);
+        } else if (const auto update = parse_incoming_update(message.body)) {
+            receive_update(*update, message.sender, *channel, now);
+        } else if (const auto reply = parse_incoming_pass_reply(message.body)) {
+            receive_pass_reply(*reply, message.sender, *channel);
+        }
+    } else if (message.channel == tell_channel && same_character(message.target, state.character)) {
+        const auto pass = parse_incoming_pass(message.body);
+        if (pass && pass->kind == IncomingPassKind::Request) receive_pass_request(*pass, message.sender, now);
+    }
 }
 
 std::filesystem::path current_profile() {
@@ -389,6 +723,11 @@ void leave_game() {
     state.online = false;
     state.open = false;
     state.tracker = {};
+    state.incoming.clear();
+    state.seen_openings.clear();
+    state.hosted.clear();
+    state.pass_responses.clear();
+    state.next_update = {};
     state.preferences = {};
     state.profile.clear();
     state.character.clear();
@@ -446,6 +785,7 @@ const char* status(const Round& round) {
 const char* roll_status(RollStatus value) {
     if (value == RollStatus::Duplicate) return "Duplicate";
     if (value == RollStatus::Replaced) return "Replaced";
+    if (value == RollStatus::Passed) return "Passed";
     return "Counted";
 }
 
@@ -515,6 +855,82 @@ int action_reply(HailstoneOut* out, bool ok, const std::string& message) {
     output.table();
     output.boolean("ok", ok);
     output.string("message", message);
+    output.close();
+    return 1;
+}
+
+const char* participation_name(Participation value) {
+    switch (value) {
+    case Participation::Ready: return "ready";
+    case Participation::Rolling: return "rolling";
+    case Participation::Unconfirmed: return "unconfirmed";
+    case Participation::Rolled: return "rolled";
+    case Participation::Passing: return "passing";
+    case Participation::Passed: return "passed";
+    }
+    return "ready";
+}
+
+const char* participant_standing(const IncomingRound& round) {
+    if (round.participation != Participation::Rolled || round.value < 0 || round.leader.value < 0) return "";
+    if (round.value == round.leader.value) {
+        if (round.leader.tied) return "tied";
+        if (same_character(round.leader.player, state.character)) return "leading";
+        return "";
+    }
+    const bool behind = round.notice.order == WinnerOrder::High ? round.value < round.leader.value
+                                                                : round.value > round.leader.value;
+    return behind ? "behind" : "";
+}
+
+int incoming_snapshot(HailstoneOut* out, Time now) {
+    tick_incoming(now);
+    const bool permitted = ready();
+    Output output(out);
+    output.table();
+    output.integer("revision", static_cast<std::int64_t>(incoming_revision));
+    output.array("rounds");
+    for (const auto& round : state.incoming) {
+        const auto& spec = round.notice.spec;
+        const bool open = round.open(now);
+        const bool can_roll = open && permitted && HAILSTONE_HOST_HAS(host, do_command) &&
+            round.participation == Participation::Ready;
+        const bool shared = open && range_is_shared(round, now);
+        const bool can_pass = open && permitted && round.participation == Participation::Rolled &&
+            !round.notice.token.empty() && chat_allowed();
+        std::string feedback = round.feedback;
+        if (feedback.empty() && open) {
+            if (!permitted) feedback = "Waiting to enter a zone where Dicewatch is allowed.";
+            else if (can_roll && shared) feedback = "Another open round uses this range. Roll is unavailable.";
+            else if (round.participation == Participation::Rolled && round.notice.token.empty())
+                feedback = "Standings are local. This notice does not support Pass.";
+            else if (round.participation == Participation::Rolled && !chat_allowed())
+                feedback = "Pass needs Hailstone chat permission.";
+        }
+        output.table();
+        output.integer("id", static_cast<std::int64_t>(round.id));
+        output.string("label", spec.label);
+        output.string("item_tag", spec.item ? spec.item->raw.substr(1, spec.item->raw.size() - 2) : std::string{});
+        output.string("host", round.organizer);
+        output.string("channel", channel_title(round.channel));
+        output.string("order", order_name(round.notice.order));
+        output.integer("low", spec.range.low);
+        output.integer("high", spec.range.high);
+        output.integer("time_left", !open ? 0 : round.deadline ?
+            std::chrono::ceil<std::chrono::seconds>(*round.deadline - now).count() : -1);
+        output.integer("value", round.value);
+        output.integer("highest", round.leader.value);
+        output.string("highest_player", round.leader.tied ? "Tie" :
+            same_character(round.leader.player, state.character) ? "You" : round.leader.player);
+        output.string("standing", participant_standing(round));
+        output.string("state", participation_name(round.participation));
+        output.boolean("open", open);
+        output.boolean("can_roll", can_roll && !shared);
+        output.boolean("can_pass", can_pass);
+        output.string("status", feedback);
+        output.close();
+    }
+    output.close();
     output.close();
     return 1;
 }
@@ -751,6 +1167,42 @@ std::optional<std::int64_t> integer_arg(const HailstoneArgs* args, std::size_t i
     return value.i;
 }
 
+int participant_action(const HailstoneArgs* args, HailstoneOut* out, bool pass, Time now) {
+    tick_incoming(now);
+    const auto id = integer_arg(args, 1);
+    if (!id || *id <= 0 || !ready() || !HAILSTONE_HOST_HAS(host, do_command)) {
+        return action_reply(out, false, "Enter a zone where Dicewatch can run commands.");
+    }
+    auto round = std::find_if(state.incoming.begin(), state.incoming.end(), [&](const IncomingRound& row) {
+        return row.id == static_cast<RoundId>(*id);
+    });
+    if (round == state.incoming.end() || !round->open(now)) return action_reply(out, false, "That round has closed.");
+
+    std::string command;
+    if (pass) {
+        if (round->participation != Participation::Rolled) return action_reply(out, false, "There is no roll to pass on.");
+        if (round->notice.token.empty()) return action_reply(out, false, "This notice does not support Pass.");
+        if (!chat_allowed()) return action_reply(out, false, "Pass needs Hailstone chat permission.");
+        auto tell = incoming_pass_command(round->organizer, {round->notice.token, IncomingPassKind::Request});
+        if (!tell) return action_reply(out, false, "Dicewatch could not address the organizer.");
+        command = std::move(*tell);
+        round->participation = Participation::Passing;
+        round->pass_requested = true;
+    } else {
+        if (round->participation != Participation::Ready) return action_reply(out, false, "You already rolled for this item.");
+        if (range_is_shared(*round, now)) return action_reply(out, false, "Another open round uses this range.");
+        const auto range = round->notice.spec.range;
+        command = "/random ";
+        if (range.low != 0) command += std::to_string(range.low) + ' ';
+        command += std::to_string(range.high);
+        round->participation = Participation::Rolling;
+    }
+    round->feedback.clear();
+    round->waiting_until = now + reply_wait;
+    host->do_command(host->host, command.c_str());
+    return action_reply(out, true, {});
+}
+
 std::optional<bool> boolean_arg(const HailstoneArgs* args, std::size_t index) {
     HailstoneValue value{};
     if (!host->arg(host->host, args, index, &value) || value.kind != HAILSTONE_BOOL) return std::nullopt;
@@ -777,7 +1229,7 @@ void start_round(std::string_view input, Settings settings, bool from_chat) {
             state.selected = result.id;
             note("Opened " + range_label(range) + " for rolls.");
             if (const auto* round = state.tracker.find(result.id)) {
-                announce(AnnouncementEvent::Opened, opening_announcement(*round));
+                announce(AnnouncementEvent::Opened, opening_announcement(*round), round);
             }
         } else {
             note(result.error, true);
@@ -790,6 +1242,10 @@ int panel_action(void*, const HailstoneArgs* args, HailstoneOut* out) noexcept {
     try {
         const auto action = string_arg(args, 0, 24);
         if (!action) return 0;
+        if (*action == "incoming") return incoming_snapshot(out, Clock::now());
+        if (*action == "incoming_roll" || *action == "incoming_pass") {
+            return participant_action(args, out, *action == "incoming_pass", Clock::now());
+        }
         if (*action == "hide") {
             state.open = false;
             return 0;
@@ -888,6 +1344,7 @@ int panel_action(void*, const HailstoneArgs* args, HailstoneOut* out) noexcept {
                 note("Select an open round and enter a valid timer.", true);
             } else {
                 note(*seconds == 0 ? "Auto end is off for this round." : "Auto end is set for this round.");
+                for (auto& round : state.hosted) if (round.id == id) round.timer_changed = true;
             }
         }
     } catch (...) {}
@@ -1007,19 +1464,26 @@ HAILSTONE_API void OnPulse() noexcept {
         if (!state.initialized) return;
         const auto now = Clock::now();
         state.tracker.tick(now);
+        tick_incoming(now);
         sync_ledger(now);
         if (!state.online && !state.zoning && now >= state.refresh_at) {
             refresh_character();
             state.refresh_at = now + std::chrono::seconds(1);
         }
+        flush_updates(now);
     } catch (...) {}
 }
 
 HAILSTONE_API int OnPacket(int stream, int direction, HailstonePacket* packet) noexcept {
     try {
-        if (stream != HAILSTONE_STREAM_ZONE || direction != HAILSTONE_IN || !packet ||
-            packet->opcode != random_reply_opcode || packet->size != random_reply_size ||
-            !packet->data || !ready()) return 0;
+        if (stream != HAILSTONE_STREAM_ZONE || direction != HAILSTONE_IN || !packet || !packet->data ||
+            (packet->opcode != random_reply_opcode && packet->opcode != channel_message_opcode) || !ready()) return 0;
+        const auto now = Clock::now();
+        if (packet->opcode == channel_message_opcode) {
+            if (const auto message = decode_channel_message(packet->data, packet->size)) receive_chat(*message, now);
+            return 0;
+        }
+        if (packet->size != random_reply_size) return 0;
         const std::uint8_t* const data = packet->data;
         const auto low = read_le32(data);
         const auto high = read_le32(data + 4);
@@ -1029,9 +1493,15 @@ HAILSTONE_API int OnPacket(int stream, int direction, HailstonePacket* packet) n
         const auto* const name = reinterpret_cast<const char*>(data + 12);
         const auto* const end = std::find(name, name + 64, '\0');
         if (end == name || end == name + 64) return 0;
-        (void)state.tracker.ingest(std::string_view(name, static_cast<std::size_t>(end - name)),
-                                   {static_cast<int>(low), static_cast<int>(high)},
-                                   static_cast<int>(value), Clock::now());
+        const std::string_view player(name, static_cast<std::size_t>(end - name));
+        const Range range{static_cast<int>(low), static_cast<int>(high)};
+        if (state.tracker.ingest(player, range, static_cast<int>(value), now)) {
+            for (auto& hosted : state.hosted) {
+                const auto* round = state.tracker.find(hosted.id);
+                if (round && round->open() && round->spec.range == range) hosted.dirty = true;
+            }
+        }
+        receive_roll(player, range, static_cast<int>(value), now);
     } catch (...) {}
     return 0;
 }

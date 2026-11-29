@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(dicewatch VERSION 0.2.4 LANGUAGES CXX)
+project(dicewatch VERSION 0.3.0 LANGUAGES CXX)
 
 include(CTest)
 
@@ -24,7 +24,7 @@ set_target_properties(dicewatch_rounds PROPERTIES
 target_include_directories(dicewatch_rounds PUBLIC src)
 dicewatch_compile_options(dicewatch_rounds)
 
-add_library(dicewatch_ledger STATIC src/ledger.cpp src/raid_summary.cpp src/announcements.cpp)
+add_library(dicewatch_ledger STATIC src/ledger.cpp src/raid_summary.cpp src/announcements.cpp src/incoming_protocol.cpp)
 set_target_properties(dicewatch_ledger PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   CXX_VISIBILITY_PRESET hidden
@@ -74,9 +74,14 @@ if(BUILD_TESTING)
   dicewatch_compile_options(dicewatch_announcements_test)
   add_test(NAME dicewatch.announcements COMMAND dicewatch_announcements_test)
 
+  add_executable(dicewatch_incoming_protocol_test tests/incoming_protocol_test.cpp)
+  target_link_libraries(dicewatch_incoming_protocol_test PRIVATE dicewatch_ledger)
+  dicewatch_compile_options(dicewatch_incoming_protocol_test)
+  add_test(NAME dicewatch.incoming_protocol COMMAND dicewatch_incoming_protocol_test)
+
   add_executable(dicewatch_host_test tests/host_test.cpp)
   target_include_directories(dicewatch_host_test SYSTEM PRIVATE vendor/hailstone)
-  target_link_libraries(dicewatch_host_test PRIVATE dicewatch Threads::Threads)
+  target_link_libraries(dicewatch_host_test PRIVATE dicewatch dicewatch_ledger Threads::Threads)
   dicewatch_compile_options(dicewatch_host_test)
   add_test(NAME dicewatch.host COMMAND dicewatch_host_test)
 

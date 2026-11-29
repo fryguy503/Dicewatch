@@ -24,6 +24,7 @@ local settings_tab = "announce"
 local announcement_draft, announcement_feedback
 local award_feedback
 local notice_view = {}
+local incoming = { refresh_at = 0, mini = false }
 
 local function act(plugin, ...)
   refresh_at = 0
@@ -101,6 +102,31 @@ local function clipped_text(x, y, width, line, shade, text)
     ui.PopClipRect()
     draw_text(x + width - dots, y, shade, "…")
   end
+end
+
+local function window_style(scale)
+  local count = ui.PushStyleColors(window_colors)
+  ui.PushStyleVar(ui.StyleVar.Alpha, 1)
+  ui.PushStyleVar(ui.StyleVar.WindowPadding, 11 * scale, 9 * scale)
+  ui.PushStyleVar(ui.StyleVar.WindowBorderSize, 1)
+  ui.PushStyleVar(ui.StyleVar.WindowRounding, 7 * scale)
+  ui.PushStyleVar(ui.StyleVar.FrameBorderSize, 1)
+  ui.PushStyleVar(ui.StyleVar.FrameRounding, 4 * scale)
+  ui.PushStyleVar(ui.StyleVar.FramePadding, 7 * scale, 4 * scale)
+  ui.PushStyleVar(ui.StyleVar.ItemSpacing, 6 * scale, 4 * scale)
+  ui.SetNextWindowBgAlpha(1)
+  return count
+end
+
+local function draw_title(x, y, width, height, line, scale)
+  rectangle(x, y, width, height, title, 4 * scale)
+  local die, icon_x, icon_y = 13 * scale, x + 7 * scale, y + (height - 13 * scale) / 2
+  ui.DrawRect(icon_x, icon_y, icon_x + die, icon_y + die, accent[1], accent[2], accent[3], 1, 3 * scale, scale)
+  for i = 1, 3 do
+    rectangle(icon_x + (1 + 3 * i) * scale, icon_y + (10 - 3 * (i - 1)) * scale,
+      1.5 * scale, 1.5 * scale, accent, scale)
+  end
+  draw_text(icon_x + die + 6 * scale, y + (height - line) / 2, ink, "Dicewatch")
 end
 
 local function styled_button(label, width, height, colors)
@@ -233,15 +259,7 @@ local function title_bar(plugin, state, scale, compact)
   local x, y = ui.GetCursorScreenPos()
   local _, line = ui.CalcTextSize("Dicewatch")
   local height = math.max(29 * scale, line + 8 * scale)
-  rectangle(x, y, width, height, title, 4 * scale)
-
-  local die, icon_x, icon_y = 13 * scale, x + 7 * scale, y + (height - 13 * scale) / 2
-  ui.DrawRect(icon_x, icon_y, icon_x + die, icon_y + die, accent[1], accent[2], accent[3], 1, 3 * scale, scale)
-  for i = 1, 3 do
-    rectangle(icon_x + (1 + 3 * i) * scale, icon_y + (10 - 3 * (i - 1)) * scale,
-      1.5 * scale, 1.5 * scale, accent, scale)
-  end
-  draw_text(icon_x + die + 6 * scale, y + (height - line) / 2, ink, "Dicewatch")
+  draw_title(x, y, width, height, line, scale)
   ui.Dummy(inline_picker and brand or (nav_on_row and width - nav_width - gap or width), height)
   if inline_picker then
     ui.SameLine(0, gap)
@@ -945,6 +963,218 @@ local function discord_panel(plugin, state, scale)
   end
 end
 
+local incoming_window = "Dicewatch Incoming Rolls"
+local incoming_standings = {
+  leading = { good, "Leading" },
+  behind = { warning, "Behind" },
+  tied = { accent, "Tied" },
+}
+
+local function incoming_feedback(round, message)
+  incoming.feedback = { id = round.id, message = message, expires = ui.GetTime() + 8 }
+end
+
+local function incoming_action(plugin, action, round)
+  local reply = plugin.action(action, round.id)
+  incoming.refresh_at = 0
+  if type(reply) ~= "table" or not reply.ok then
+    local fallback = action == "incoming_roll" and "Could not submit the roll." or "Could not pass on this roll."
+    incoming_feedback(round, type(reply) == "table" and reply.message or fallback)
+  elseif incoming.feedback and incoming.feedback.id == round.id then
+    incoming.feedback = nil
+  end
+end
+
+local function incoming_text(text, width, shade)
+  local x, y = ui.GetCursorScreenPos()
+  local measured, height = ui.CalcTextSize(text)
+  clipped_text(x, y, width, height, shade, text)
+  ui.Dummy(width, height)
+  if measured > width and ui.IsItemHovered() then ui.SetTooltip(text) end
+end
+
+local function inspect_incoming_item(round, width, scale)
+  local label = round.label ~= "" and round.label or "Loot roll"
+  if round.item_tag == "" then
+    incoming_text(label, width, ink)
+    return
+  end
+
+  local x, y = ui.GetCursorScreenPos()
+  local measured, height = ui.CalcTextSize(label)
+  local link_width = math.max(1, math.min(width, measured))
+  local clicked = ui.InvisibleButton("##item", link_width, height + 3 * scale, ui.ButtonFlags.EnableNav)
+  local shade = ui.IsItemHovered() and amber_hover or accent
+  clipped_text(x, y, link_width, height, shade, label)
+  ui.DrawLine(x, y + height, x + link_width, y + height, shade[1], shade[2], shade[3], 1)
+  if ui.IsItemHovered() then ui.SetTooltip(measured > width and (label .. "\nOpen item details") or "Open item details") end
+  if clicked then
+    local api = hs.UI
+    local link = api and api.chat and api.chat.Link
+    if not link or not pcall(link, 1, 27, round.item_tag) then
+      incoming_feedback(round, "Item details are unavailable.")
+    end
+  end
+end
+
+local function incoming_round(plugin, round, scale)
+  ui.PushID(round.id)
+  local width = ui.GetContentRegionAvail()
+  local left = ui.GetCursorPos()
+  local gap = 6 * scale
+  local timer = not round.open and "Closed"
+    or round.time_left >= 0 and time_text(round.time_left) .. " left" or "Open"
+  timer = "●  " .. timer
+  local timer_width = ui.CalcTextSize(timer)
+  local inline_timer = width >= timer_width + 110 * scale
+  inspect_incoming_item(round, inline_timer and width - timer_width - gap or width, scale)
+  if inline_timer then ui.SameLine(left + width - timer_width) end
+  tint(round.open and good or muted, timer)
+  incoming_text(round.host .. " · " .. round.channel, width, muted)
+
+  local result = round.value >= 0 and ("Rolled " .. round.value) or nil
+  local standing = round.state == "rolled" and incoming_standings[round.standing]
+  local pass_text = round.state == "passed" and "Passed" or round.state == "passing" and "Passing…"
+    or round.open and round.state == "rolled" and result and "Pass" or nil
+  local rolling_text = round.state == "rolling" and "Rolling…"
+    or round.state == "unconfirmed" and "Roll sent" or nil
+  local roll_width = round.open and round.state == "ready" and 66 * scale or 0
+  local result_width = 0
+  if result or rolling_text then
+    local result_label = result or rolling_text
+    result_width = ui.CalcTextSize(result_label)
+    if standing then result_width = math.max(result_width, ui.CalcTextSize(standing[2])) end
+  end
+  local pass_width = pass_text and (ui.CalcTextSize(pass_text) + 16 * scale) or 0
+  local actions_width = math.max(roll_width, result_width) + pass_width
+  if result_width > 0 and pass_width > 0 then actions_width = actions_width + gap end
+  local inline_actions = actions_width > 0 and width >= actions_width + 134 * scale
+  local detail_width = inline_actions and width - actions_width - gap or width
+  local rank = round.order == "low" and "Lowest roll" or "Highest roll"
+  local detail = rank .. " —"
+  if round.highest >= 0 then
+    detail = rank .. " " .. round.highest
+    if round.highest_player ~= "" then detail = detail .. " · " .. round.highest_player end
+  end
+
+  ui.BeginGroup()
+  incoming_text(range_text(round) .. (round.order == "low" and " · Low wins" or " · High wins"), detail_width, muted)
+  incoming_text(detail, detail_width, ink)
+  ui.EndGroup()
+  if inline_actions then ui.SameLine(left + width - actions_width) end
+
+  if result or rolling_text then
+    ui.BeginGroup()
+    tint(standing and standing[1] or muted, result or rolling_text)
+    if standing then tint(standing[1], standing[2]) end
+    ui.EndGroup()
+  end
+  if pass_text then
+    if result_width > 0 then ui.SameLine(0, gap) end
+    if pass_text == "Pass" then
+      if action_button("Pass", round.can_pass) then incoming_action(plugin, "incoming_pass", round) end
+    else
+      tint(muted, pass_text)
+    end
+  end
+  if roll_width > 0 then
+    if not round.can_roll then ui.BeginDisabled() end
+    local pressed = styled_button("Roll", roll_width, 0, primary_colors)
+    if not round.can_roll then ui.EndDisabled() end
+    if pressed and round.can_roll then incoming_action(plugin, "incoming_roll", round) end
+  end
+
+  local feedback = incoming.feedback
+  if feedback and feedback.id == round.id and ui.GetTime() < feedback.expires then
+    wrap_tint(warning, feedback.message)
+  elseif round.status ~= "" then
+    wrap_tint(muted, round.status)
+  end
+  ui.PopID()
+end
+
+ui.window(incoming_window, function()
+  local plugin = hs.Plugin("dicewatch")
+  if not plugin then
+    incoming = { refresh_at = 0, mini = false }
+    return
+  end
+  local now = ui.GetTime()
+  if now >= incoming.refresh_at then
+    incoming.refresh_at = now + 0.2
+    incoming.snapshot = plugin.action("incoming")
+  end
+  local data = incoming.snapshot
+  if type(data) ~= "table" or type(data.rounds) ~= "table" or #data.rounds == 0 then
+    incoming.mini, incoming.feedback = false, nil
+    return
+  end
+  if incoming.revision ~= data.revision then
+    incoming.revision, incoming.mini = data.revision, false
+  end
+
+  local open = 0
+  for _, round in ipairs(data.rounds) do
+    if round.open then open = open + 1 end
+  end
+  local io = ui.GetIO()
+  local scale = math.max(0.65, io.uiScale or 1)
+  local width = math.floor(math.max(1, math.min((incoming.mini and 256 or 396) * scale, (io.width or 1280) - 24)))
+  local height_limit = math.min(480 * scale, math.max(1, (io.height or 720) - 32))
+  local rightmost = math.max(0, (io.width or 1280) - width - 12)
+  local x, y, _, previous_height = ui.FindWindowRect(incoming_window)
+  local lowest = math.max(0, (io.height or 720) - math.min(previous_height or height_limit, height_limit) - 12)
+  if not x then
+    ui.SetNextWindowPos(math.min(24 * scale, rightmost), math.min(72 * scale, lowest), ui.Cond.FirstUseEver)
+  elseif x < 0 or x > rightmost or y < 0 or y > lowest then
+    ui.SetNextWindowPos(math.max(0, math.min(x, rightmost)), math.max(0, math.min(y, lowest)), ui.Cond.Always)
+  end
+  local colors = window_style(scale)
+  ui.SetNextWindowSize(width, 0, ui.Cond.Always)
+  local size_constraints = ui.SetNextWindowSizeConstraints
+  if size_constraints then size_constraints(width, 0, width, height_limit) end
+  local flags = ui.WindowFlags.NoTitleBar | ui.WindowFlags.AlwaysAutoResize | ui.WindowFlags.NoFocusOnAppearing
+  if ui.Begin(incoming_window, nil, flags) then
+    local available = ui.GetContentRegionAvail()
+    local title_x, title_y = ui.GetCursorScreenPos()
+    local _, line = ui.CalcTextSize("Dicewatch")
+    local height = math.max(29 * scale, line + 8 * scale)
+    local button = incoming.mini and ("Incoming (" .. open .. ")") or "Mini"
+    local button_width = ui.CalcTextSize(button) + 14 * scale
+    local inline = available >= button_width + 104 * scale
+    draw_title(title_x, title_y, available, height, line, scale)
+    ui.Dummy(inline and available - button_width - 6 * scale or available, height)
+    if inline then ui.SameLine(0, 6 * scale) end
+    if ui.Button(button, math.min(button_width, available), height) then incoming.mini = not incoming.mini end
+    if ui.IsItemHovered() then
+      ui.SetTooltip(incoming.mini and "Expand incoming rolls" or "Minimize incoming rolls")
+    end
+    if not incoming.mini then
+      local heading = "Incoming rolls"
+      local count = open == 0 and "No open rolls" or (open .. " open")
+      local left = ui.GetCursorPos()
+      local count_width = ui.CalcTextSize(count)
+      tint(muted, heading)
+      if available >= ui.CalcTextSize(heading) + count_width + 12 * scale then
+        ui.SameLine(left + available - count_width)
+      end
+      tint(muted, count)
+      local list_height = math.max(line, height_limit - height - 3 * line)
+      local scroll_list = not size_constraints and #data.rounds * 105 * scale > list_height
+      if not scroll_list or ui.BeginChild("##incoming-scroll", 0, list_height, false) then
+        for _, round in ipairs(data.rounds) do
+          ui.Separator()
+          incoming_round(plugin, round, scale)
+        end
+      end
+      if scroll_list then ui.EndChild() end
+    end
+  end
+  ui.End()
+  ui.PopStyleVar(8)
+  ui.PopStyleColor(colors)
+end)
+
 ui.window("Dicewatch", function()
   local plugin = hs.Plugin("dicewatch")
   if not plugin then
@@ -984,17 +1214,8 @@ ui.window("Dicewatch", function()
   elseif not x and rightmost < 60 then
     ui.SetNextWindowPos(rightmost, 60, ui.Cond.FirstUseEver)
   end
-  local color_count = ui.PushStyleColors(window_colors)
-  ui.PushStyleVar(ui.StyleVar.Alpha, 1)
-  ui.PushStyleVar(ui.StyleVar.WindowPadding, 11 * scale, 9 * scale)
-  ui.PushStyleVar(ui.StyleVar.WindowBorderSize, 1)
-  ui.PushStyleVar(ui.StyleVar.WindowRounding, 7 * scale)
-  ui.PushStyleVar(ui.StyleVar.FrameBorderSize, 1)
-  ui.PushStyleVar(ui.StyleVar.FrameRounding, 4 * scale)
-  ui.PushStyleVar(ui.StyleVar.FramePadding, 7 * scale, 4 * scale)
-  ui.PushStyleVar(ui.StyleVar.ItemSpacing, 6 * scale, 4 * scale)
+  local color_count = window_style(scale)
   ui.SetNextWindowSize(width, 0, ui.Cond.Always)
-  ui.SetNextWindowBgAlpha(1)
   local shown = ui.Begin("Dicewatch", true, ui.WindowFlags.NoTitleBar | ui.WindowFlags.AlwaysAutoResize)
   if shown then
     title_bar(plugin, state, scale, compact)

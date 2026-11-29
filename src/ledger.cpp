@@ -106,7 +106,10 @@ bool valid_audit(const Round& round) {
         }
     }
     for (std::size_t index = 0; index < round.rolls.size(); ++index) {
-        if (round.rolls[index].status != statuses[index]) return false;
+        const auto actual = round.rolls[index].status;
+        if (actual != statuses[index] && (actual != RollStatus::Passed || statuses[index] != RollStatus::Counted)) {
+            return false;
+        }
     }
     return true;
 }
@@ -284,7 +287,7 @@ std::optional<LedgerEntry> decode(std::string_view prefix, std::string_view body
         const auto value = static_cast<int>(input.number(2));
         const auto elapsed = restore_time(input.number(8));
         const auto status = input.number(1);
-        if (!elapsed || status > static_cast<unsigned>(RollStatus::Replaced)) return std::nullopt;
+        if (!elapsed || status > static_cast<unsigned>(RollStatus::Passed)) return std::nullopt;
         round.rolls.push_back({std::move(player), value, *elapsed, static_cast<RollStatus>(status)});
     }
     if (!input.exhausted() || !valid_entry(entry)) return std::nullopt;

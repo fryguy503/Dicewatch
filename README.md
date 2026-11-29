@@ -1,10 +1,10 @@
 # Dicewatch
 
-Dicewatch is a Hailstone add-on for tracking loot rolls on EQEmu servers that use the standard RoF2 protocol. Keep several items open at once, each with its own range, timer, standings, and result.
+Dicewatch is a Hailstone add-on for running and joining loot rolls on EQEmu servers that use the standard RoF2 protocol. Keep several items open at once, each with its own range, timer, standings, and result.
 
 ## Install
 
-Use **Add-ons** on Hailstone's login screen to install `fryguy503/Dicewatch`. Dicewatch requires Hailstone 0.7.2-beta or later and ships for Windows x64, Linux x64, and macOS arm64. Open it with `/dice` or `/dicewatch`, or from the in-game Plugins menu.
+In **Add-ons** on Hailstone's login screen, enter `fryguy503/Dicewatch` as the source. If you installed Dicewatch from that source already, use **Add-ons** to check for updates. Dicewatch requires Hailstone 0.7.2-beta or later and ships for Windows x64, Linux x64, and macOS arm64. Open it with `/dice` or `/dicewatch`, or from the in-game Plugins menu.
 
 Servers that enforce an add-on allowlist must permit Dicewatch. Hailstone's normal native add-on approval applies.
 
@@ -25,6 +25,16 @@ Dicewatch opens one round per exact pair of bounds. A 0–1000 round and a 200�
 - **End** closes the selected round. **Auto end** accepts a preset or a custom number of seconds. Set the timer to zero to keep a round open until you end it.
 - **Settings → Round defaults** sets the timer, winning order, and which roll counts when a player rolls more than once. Each new round starts with those defaults unless you override them in the form.
 - **Ledger** shows the latest 200 completed rounds for this character across play sessions. View and round defaults are saved per character.
+
+## Join announced rolls
+
+When you receive a Dicewatch opening announcement, **Incoming rolls** shows the item, organizer, range, and any timer. Several announced items can share the window. **Mini** collapses the panel and keeps its entries available. Select a linked item name to open Hailstone's Item Display, including any augments in the original link. Announcements with a plain item name show a plain label.
+
+- **Roll** sends the game's `/random` for those bounds once. The button locks when you click it, and Dicewatch displays your result when the server reply arrives.
+- Incoming rolls shows the current eligible leader from the organizer's standings. Your result is green when leading, red when behind, amber when tied, and gray after you pass.
+- After rolling, select **Pass** while the round is open. The organizer's Dicewatch confirms the withdrawal and updates the standings. Your original number stays visible.
+
+For shared standings and **Pass**, both the organizer and participant need Dicewatch 0.3 or later. The organizer must enable **Auto-send** for round openings. Older Dicewatch notices can still show a local **Roll** button. Use different bounds for simultaneous rounds, including rounds run by different organizers, because the server's roll replies identify the roller and bounds.
 
 ## Loot Ledger
 
@@ -48,9 +58,9 @@ Round announcements include the item or label, exact `/random` command, winning 
 
 ## Permissions and data
 
-Dicewatch needs `read` to identify the active character, `commands` to register `/dicewatch`, `/dice`, and `/itemroll`, and `ui` for the panel. The `packets` capability lets it observe the server's roll replies. It reads only the inbound zone roll reply for RoF2, validates the payload, and leaves it intact. Chat messages cannot put a roll on the board. Dicewatch stores finished round data and award names locally in the character's Dicewatch configuration directory. The Discord summary is plain text that you can copy and share.
+Dicewatch needs `read` to identify the active character, `commands` to register `/dicewatch`, `/dice`, and `/itemroll` and use Hailstone's roll and item link actions, and `ui` for the panels. The `packets` capability lets it observe validated RoF2 zone roll replies and Dicewatch messages carried in chat. The add-on leaves those packets intact. The organizer's tracker counts server roll replies. Dicewatch stores finished round data and award names locally in the character's Dicewatch configuration directory. The Discord summary is plain text that you can copy and share.
 
-The `chat` capability is used for Auto-send. If the selected destination is unavailable or chat permission is restricted, the announcement remains available to copy from Dicewatch.
+The `chat` capability is used for Auto-send, standings updates, and sending or confirming passes. Pass requests travel by tell to the organizer, who confirms them on the announcement channel. If the selected destination is unavailable or chat permission is restricted, the announcement remains available to copy from Dicewatch.
 
 The add-on limits the number of tracked ranges, stored rolls, and history entries. The panel reports when a round's log reaches its limit. Item-link labels and notes are treated as data.
 
