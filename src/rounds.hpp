@@ -87,6 +87,7 @@ struct Round {
     std::optional<EndReason> end_reason;
     std::vector<Roll> rolls;
     std::size_t dropped_rolls = 0;
+    std::uint64_t ranking_revision = 0;
 
     [[nodiscard]] bool open() const { return !ended_at.has_value(); }
     [[nodiscard]] std::optional<int> remaining_seconds(Time now) const;
@@ -111,12 +112,14 @@ public:
     [[nodiscard]] const std::vector<Round>& rounds() const { return rounds_; }
     [[nodiscard]] const std::vector<Round>& history() const { return history_; }
     [[nodiscard]] std::uint64_t history_revision() const { return history_revision_; }
+    [[nodiscard]] std::uint64_t revision() const { return revision_; }
 
 private:
     void finish(Round& round, EndReason reason, Time now);
 
     RoundId next_id_ = 1;
     std::uint64_t history_revision_ = 0;
+    std::uint64_t revision_ = 0;
     std::vector<Round> rounds_;
     std::vector<Round> history_;
 };

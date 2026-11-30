@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(dicewatch VERSION 0.3.0 LANGUAGES CXX)
+project(dicewatch VERSION 0.3.1 LANGUAGES CXX)
 
 include(CTest)
 
@@ -91,5 +91,10 @@ if(BUILD_TESTING)
       add_test(NAME dicewatch.lua.${interface} COMMAND "${DICEWATCH_LUAC}" -p
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/${interface}/dicewatch.lua")
     endforeach()
+  endif()
+  find_program(DICEWATCH_LUA NAMES lua5.4 lua54 lua)
+  if(DICEWATCH_LUA)
+    add_test(NAME dicewatch.lua.ui COMMAND "${DICEWATCH_LUA}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/dicewatch_ui_test.lua" "${CMAKE_CURRENT_SOURCE_DIR}")
   endif()
 endif()

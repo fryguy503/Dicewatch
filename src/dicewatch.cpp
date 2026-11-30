@@ -20,6 +20,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -44,6 +45,7 @@ constexpr auto reply_wait = std::chrono::seconds(8);
 constexpr auto keep_closed = std::chrono::minutes(2);
 constexpr auto notice_lifetime = std::chrono::hours(2);
 constexpr auto update_interval = std::chrono::milliseconds(650);
+constexpr std::size_t view_page_size = 8;
 
 struct Leader {
     int value = -1;
@@ -135,6 +137,8 @@ struct Runtime {
     std::uint64_t observed_history = 0;
     std::uint64_t ledger_revision = 0;
     std::uint64_t announcement_revision = 0;
+    std::uint64_t view_changes = 0;
+    std::uint64_t incoming_changes = 0;
     RoundId selected = 0;
     Time refresh_at;
     Time ledger_retry_at;
@@ -146,6 +150,64 @@ struct Runtime {
 };
 
 Runtime state;
+
+enum class Panel { Round, New, Settings, Ledger, Discord, Results };
+struct MainStamp {
+    std::array<int, max_round_slots> timers{};
+    std::uint64_t tracker = 0, settings = 0, ledger = 0;
+    std::int64_t ranked_page = 1, log_page = 1;
+    Panel panel = Panel::Round;
+    bool open = false, ready = false, chat = false, clipboard = false;
+
+    bool operator==(const MainStamp& other) const {
+        return std::tie(timers, tracker, settings, ledger, ranked_page, log_page, panel, open, ready, chat, clipboard) ==
+            std::tie(other.timers, other.tracker, other.settings, other.ledger, other.ranked_page, other.log_page,
+                     other.panel, other.open, other.ready, other.chat, other.clipboard);
+    }
+};
+struct CachedRanking {
+    RoundId id = 0;
+    std::uint64_t revision = 0;
+    bool open = false;
+    std::vector<Standing> standings;
+    std::string leader;
+    std::optional<std::string> summary;
+};
+struct AnnouncementPreviews {
+    Settings defaults;
+    std::string start, award;
+};
+struct MainView {
+    std::optional<MainStamp> stamp;
+    std::array<CachedRanking, max_round_slots> rankings;
+    std::optional<AnnouncementPreviews> previews;
+    Time next_clipboard_probe;
+    bool clipboard = false;
+    std::int64_t revision = 0;
+};
+struct IncomingStamp {
+    std::array<int, max_incoming_rounds> timers{};
+    std::uint64_t changes = 0;
+    std::uint32_t shared = 0;
+    bool ready = false, chat = false;
+
+    bool operator==(const IncomingStamp& other) const {
+        return std::tie(timers, changes, shared, ready, chat) ==
+            std::tie(other.timers, other.changes, other.shared, other.ready, other.chat);
+    }
+};
+MainView main_view;
+std::optional<IncomingStamp> incoming_stamp;
+std::int64_t incoming_content_revision = 0;
+
+std::int64_t next_view_revision() {
+    // Lua can survive a DLL replacement. Use a new clock-derived epoch instead of restarting at one.
+    static std::int64_t last = 0;
+    const auto now = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+    last = std::max<std::int64_t>(last + 1, now);
+    return last;
+}
+
 bool roll_command_registered = false;
 bool panel_command_registered = false;
 bool dice_command_registered = false;
@@ -153,6 +215,8 @@ bool model_registered = false;
 bool action_registered = false;
 bool ledger_registered = false;
 bool report_registered = false;
+bool flags_registered = false;
+bool view_registered = false;
 RoundId next_incoming_id = 1;
 std::uint64_t incoming_revision = 0;
 
@@ -217,6 +281,7 @@ std::optional<AnnouncementSettings> read_announcements(std::string_view start_mo
 }
 
 void note(std::string message, bool error = false) {
+    if (state.message != message || state.error != error) ++state.view_changes;
     state.message = std::move(message);
     state.error = error;
 }
@@ -322,6 +387,7 @@ void announce(AnnouncementEvent event, AnnouncementText message, const Round* op
         }
     }
     state.announcement = std::move(result);
+    ++state.view_changes;
 }
 
 bool same_character(std::string_view a, std::string_view b) {
@@ -331,23 +397,31 @@ bool same_character(std::string_view a, std::string_view b) {
 }
 
 void tick_incoming(Time now) {
+    bool changed = false;
     for (auto& round : state.incoming) {
         if (now >= round.waiting_until) {
             if (round.participation == Participation::Rolling) {
                 round.participation = Participation::Unconfirmed;
                 round.feedback = "No roll reply received. This roll stays locked.";
+                changed = true;
             } else if (round.participation == Participation::Passing) {
                 round.participation = Participation::Rolled;
                 round.feedback = "Pass was not confirmed. You can retry while the round is open.";
+                changed = true;
             }
         }
-        if (!round.open(now) && !round.closed_at) round.closed_at = now;
+        if (!round.open(now) && !round.closed_at) {
+            round.closed_at = now;
+            changed = true;
+        }
     }
+    const auto previous_size = state.incoming.size();
     state.incoming.erase(std::remove_if(state.incoming.begin(), state.incoming.end(), [now](const IncomingRound& round) {
         return round.closed_at && now - *round.closed_at >= keep_closed;
     }), state.incoming.end());
     state.seen_openings.erase(std::remove_if(state.seen_openings.begin(), state.seen_openings.end(),
         [now](const ObservedOpening& seen) { return now >= seen.forget_at; }), state.seen_openings.end());
+    if (changed || previous_size != state.incoming.size()) ++state.incoming_changes;
 }
 
 const Round* find_hosted_source(RoundId id) {
@@ -360,6 +434,7 @@ const Round* find_hosted_source(RoundId id) {
 }
 
 void flush_updates(Time now) {
+    if (state.pass_responses.empty() && state.hosted.empty()) return;
     if (now < state.next_update || !ready() || !chat_allowed()) return;
     state.pass_responses.erase(std::remove_if(state.pass_responses.begin(), state.pass_responses.end(),
         [now](const PassResponse& response) { return now >= response.expires; }), state.pass_responses.end());
@@ -450,6 +525,7 @@ void receive_opening(IncomingOpening notice, std::string_view sender, Announceme
     if (round.notice.duration_seconds > 0) round.deadline = now + std::chrono::seconds(round.notice.duration_seconds);
     state.incoming.push_back(std::move(round));
     ++incoming_revision;
+    ++state.incoming_changes;
 }
 
 void receive_update(const IncomingUpdate& update, std::string_view sender, AnnouncementChannel channel, Time now) {
@@ -465,6 +541,7 @@ void receive_update(const IncomingUpdate& update, std::string_view sender, Annou
         round.deadline = update.seconds > 0 ? std::optional<Time>(now + std::chrono::seconds(update.seconds)) : std::nullopt;
         if (round.host_closed) round.closed_at = now;
         else round.closed_at.reset();
+        ++state.incoming_changes;
         return;
     }
 }
@@ -501,6 +578,7 @@ void receive_pass_reply(const IncomingPassReply& reply, std::string_view sender,
             round.participation = Participation::Rolled;
             round.feedback = "Organizer could not withdraw your roll.";
         }
+        ++state.incoming_changes;
         return;
     }
 }
@@ -543,6 +621,7 @@ void receive_roll(std::string_view name, Range range, int value, Time now) {
         match->value = value;
         match->participation = Participation::Rolled;
         match->feedback.clear();
+        ++state.incoming_changes;
     }
     if (!match->notice.token.empty() || match->legacy_rollers.size() >= max_rolls_per_round ||
         std::any_of(match->legacy_rollers.begin(), match->legacy_rollers.end(), [&](const std::string& previous) {
@@ -550,8 +629,13 @@ void receive_roll(std::string_view name, Range range, int value, Time now) {
         })) return;
     match->legacy_rollers.emplace_back(name);
     const bool better = match->notice.order == WinnerOrder::High ? value > match->leader.value : value < match->leader.value;
-    if (match->leader.value < 0 || better) match->leader = {value, std::string(name), false};
-    else if (match->leader.value == value) match->leader.tied = true;
+    if (match->leader.value < 0 || better) {
+        match->leader = {value, std::string(name), false};
+        ++state.incoming_changes;
+    } else if (match->leader.value == value && !match->leader.tied) {
+        match->leader.tied = true;
+        ++state.incoming_changes;
+    }
 }
 
 void receive_chat(const ChannelMessageView& message, Time now) {
@@ -740,6 +824,10 @@ void leave_game() {
     state.observed_history = 0;
     state.ledger_revision = 0;
     state.announcement_revision = 0;
+    state.view_changes = 0;
+    state.incoming_changes = 0;
+    main_view = {};
+    incoming_stamp.reset();
     state.selected = 0;
     state.refresh_at = {};
     state.ledger_retry_at = {};
@@ -883,28 +971,51 @@ const char* participant_standing(const IncomingRound& round) {
     return behind ? "behind" : "";
 }
 
-int incoming_snapshot(HailstoneOut* out, Time now) {
+int incoming_snapshot(HailstoneOut* out, Time now, std::optional<std::int64_t> known) {
     tick_incoming(now);
-    const bool permitted = ready();
+    IncomingStamp stamp;
+    stamp.changes = state.incoming_changes;
+    stamp.ready = ready();
+    stamp.chat = chat_allowed();
+    const bool command = HAILSTONE_HOST_HAS(host, do_command);
+    for (std::size_t i = 0; i < state.incoming.size(); ++i) {
+        const auto& round = state.incoming[i];
+        if (!round.open(now)) continue;
+        stamp.timers[i] = round.deadline ? static_cast<int>(
+            std::chrono::ceil<std::chrono::seconds>(*round.deadline - now).count()) : -1;
+        if (stamp.ready && command && round.participation == Participation::Ready && range_is_shared(round, now)) {
+            stamp.shared |= std::uint32_t{1} << i;
+        }
+    }
     Output output(out);
+    if (!incoming_stamp || !(*incoming_stamp == stamp)) {
+        incoming_content_revision = next_view_revision();
+        incoming_stamp = stamp;
+    }
+    if (known && *known == incoming_content_revision) {
+        output.boolean(nullptr, false);
+        return 1;
+    }
     output.table();
     output.integer("revision", static_cast<std::int64_t>(incoming_revision));
+    output.integer("content_revision", incoming_content_revision);
     output.array("rounds");
-    for (const auto& round : state.incoming) {
+    for (std::size_t i = 0; i < state.incoming.size(); ++i) {
+        const auto& round = state.incoming[i];
         const auto& spec = round.notice.spec;
-        const bool open = round.open(now);
-        const bool can_roll = open && permitted && HAILSTONE_HOST_HAS(host, do_command) &&
+        const bool open = stamp.timers[i] != 0;
+        const bool can_roll = open && stamp.ready && command &&
             round.participation == Participation::Ready;
-        const bool shared = open && range_is_shared(round, now);
-        const bool can_pass = open && permitted && round.participation == Participation::Rolled &&
-            !round.notice.token.empty() && chat_allowed();
-        std::string feedback = round.feedback;
-        if (feedback.empty() && open) {
-            if (!permitted) feedback = "Waiting to enter a zone where Dicewatch is allowed.";
+        const bool shared = (stamp.shared & (std::uint32_t{1} << i)) != 0;
+        const bool can_pass = open && stamp.ready && round.participation == Participation::Rolled &&
+            !round.notice.token.empty() && stamp.chat;
+        const char* feedback = round.feedback.c_str();
+        if (round.feedback.empty() && open) {
+            if (!stamp.ready) feedback = "Waiting to enter a zone where Dicewatch is allowed.";
             else if (can_roll && shared) feedback = "Another open round uses this range. Roll is unavailable.";
             else if (round.participation == Participation::Rolled && round.notice.token.empty())
                 feedback = "Standings are local. This notice does not support Pass.";
-            else if (round.participation == Participation::Rolled && !chat_allowed())
+            else if (round.participation == Participation::Rolled && !stamp.chat)
                 feedback = "Pass needs Hailstone chat permission.";
         }
         output.table();
@@ -916,8 +1027,7 @@ int incoming_snapshot(HailstoneOut* out, Time now) {
         output.string("order", order_name(round.notice.order));
         output.integer("low", spec.range.low);
         output.integer("high", spec.range.high);
-        output.integer("time_left", !open ? 0 : round.deadline ?
-            std::chrono::ceil<std::chrono::seconds>(*round.deadline - now).count() : -1);
+        output.integer("time_left", stamp.timers[i]);
         output.integer("value", round.value);
         output.integer("highest", round.leader.value);
         output.string("highest_player", round.leader.tied ? "Tie" :
@@ -935,28 +1045,34 @@ int incoming_snapshot(HailstoneOut* out, Time now) {
     return 1;
 }
 
-void emit_announcements(Output& output) {
+AnnouncementPreviews make_previews() {
     Round sample;
     sample.spec = {{200, 1000}, "Band of Echoes", {}};
     sample.settings = state.preferences.defaults;
     if (sample.settings.duration_seconds > 0) sample.deadline = Time{} + std::chrono::seconds(sample.settings.duration_seconds);
+    auto start = opening_announcement(sample).plain;
+    sample.settings.order = WinnerOrder::High;
+    sample.deadline.reset();
+    sample.ended_at = Time{};
+    sample.end_reason = EndReason::Manual;
+    sample.rolls = {{"Trust", 921, {}, RollStatus::Counted}, {"Wren", 803, {}, RollStatus::Counted}};
+    auto award = award_announcement(LedgerEntry{{}, {}, 0, std::move(sample), "Wren"}).plain;
+    return {state.preferences.defaults, std::move(start), std::move(award)};
+}
 
+void emit_announcements(Output& output, bool can_chat, bool clipboard, const AnnouncementPreviews* previews) {
     const auto& settings = state.preferences.announcements;
     output.table("announcements");
     output.string("start_mode", announcement_mode_name(settings.start_mode));
     output.string("start_channel", announcement_channel_name(settings.start_channel));
     output.string("award_mode", announcement_mode_name(settings.award_mode));
     output.string("award_channel", announcement_channel_name(settings.award_channel));
-    output.boolean("chat_allowed", chat_allowed());
-    output.boolean("clipboard_available", clipboard_available());
-    output.string("start_preview", opening_announcement(sample).plain);
-
-    sample.settings.order = WinnerOrder::High;
-    sample.deadline.reset();
-    sample.ended_at = Time{};
-    sample.end_reason = EndReason::Manual;
-    sample.rolls = {{"Trust", 921, {}, RollStatus::Counted}, {"Wren", 803, {}, RollStatus::Counted}};
-    output.string("award_preview", award_announcement(LedgerEntry{{}, {}, 0, std::move(sample), "Wren"}).plain);
+    output.boolean("chat_allowed", can_chat);
+    if (previews) {
+        output.boolean("clipboard_available", clipboard);
+        output.string("start_preview", previews->start);
+        output.string("award_preview", previews->award);
+    }
     output.close();
 
     if (state.announcement) {
@@ -971,11 +1087,8 @@ void emit_announcements(Output& output) {
     }
 }
 
-void emit_round(Output& output, const Round& round, Time now, bool detail, bool summary,
-                const char* key = nullptr, const LedgerEntry* receipt = nullptr) {
-    const auto standings = round.standings();
-    const auto leader = leading_text(round, standings);
-    output.table(key);
+void emit_round_fields(Output& output, const Round& round, Time now, std::size_t counted,
+                       const std::string& leader, const LedgerEntry* receipt) {
     output.integer("id", static_cast<std::int64_t>(round.id));
     output.string("label", round.spec.label);
     output.integer("low", round.spec.range.low);
@@ -984,7 +1097,7 @@ void emit_round(Output& output, const Round& round, Time now, bool detail, bool 
     output.boolean("closed", !round.open());
     output.string("status", status(round));
     output.integer("total", static_cast<std::int64_t>(round.rolls.size()));
-    output.integer("counted", static_cast<std::int64_t>(standings.size()));
+    output.integer("counted", static_cast<std::int64_t>(counted));
     output.integer("dropped", static_cast<std::int64_t>(round.dropped_rolls));
     output.integer("remaining", round.remaining_seconds(now).value_or(-1));
     output.string("leader", leader);
@@ -995,29 +1108,63 @@ void emit_round(Output& output, const Round& round, Time now, bool detail, bool 
         output.string("date", local_date(receipt->ended_unix));
         output.string("recipient", receipt->recipient);
     }
-    if (summary && !round.open()) output.string("summary", summarize(round, standings, leader));
-    if (detail) {
-        output.array("ranked");
-        for (const auto& entry : standings) {
-            output.table();
-            output.integer("rank", static_cast<std::int64_t>(entry.rank));
-            output.string("player", entry.player);
-            output.integer("value", entry.value);
-            output.close();
-        }
-        output.close();
-        output.array("log");
-        for (auto it = round.rolls.rbegin(); it != round.rolls.rend(); ++it) {
-            output.table();
-            const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(it->received_at - round.started_at);
-            output.integer("time", std::max<std::int64_t>(0, elapsed.count()));
-            output.string("player", it->player);
-            output.integer("value", it->value);
-            output.string("status", roll_status(it->status));
-            output.close();
-        }
+}
+
+void emit_ranking(Output& output, const std::vector<Standing>& standings, std::size_t first, std::size_t count) {
+    output.array("ranked");
+    for (auto i = first; i < std::min(first + count, standings.size()); ++i) {
+        const auto& entry = standings[i];
+        output.table();
+        output.integer("rank", static_cast<std::int64_t>(entry.rank));
+        output.string("player", entry.player);
+        output.integer("value", entry.value);
         output.close();
     }
+    output.close();
+}
+
+void emit_roll_log(Output& output, const Round& round, std::size_t first, std::size_t count) {
+    output.array("log");
+    for (auto i = first; i < std::min(first + count, round.rolls.size()); ++i) {
+        const auto& entry = round.rolls[round.rolls.size() - i - 1];
+        output.table();
+        const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(entry.received_at - round.started_at);
+        output.integer("time", std::max<std::int64_t>(0, elapsed.count()));
+        output.string("player", entry.player);
+        output.integer("value", entry.value);
+        output.string("status", roll_status(entry.status));
+        output.close();
+    }
+    output.close();
+}
+
+void emit_round(Output& output, const Round& round, Time now, bool detail, bool summary,
+                const char* key = nullptr, const LedgerEntry* receipt = nullptr) {
+    const auto standings = round.standings();
+    const auto leader = leading_text(round, standings);
+    output.table(key);
+    emit_round_fields(output, round, now, standings.size(), leader, receipt);
+    if (summary && !round.open()) output.string("summary", summarize(round, standings, leader));
+    if (detail) {
+        emit_ranking(output, standings, 0, standings.size());
+        emit_roll_log(output, round, 0, round.rolls.size());
+    }
+    output.close();
+}
+
+void emit_main_fields(Output& output, bool permitted) {
+    output.boolean("ready", permitted);
+    output.string("message", state.message);
+    output.boolean("error", state.error);
+    output.string("view", view_name(state.preferences.view));
+    output.boolean("mini", state.preferences.mini);
+    output.integer("selected", static_cast<std::int64_t>(state.selected));
+    output.string("ledger_session", state.session);
+    output.integer("ledger_revision", static_cast<std::int64_t>(state.ledger_revision));
+    output.table("defaults");
+    output.string("duplicate", duplicate_name(state.preferences.defaults.duplicates));
+    output.string("order", order_name(state.preferences.defaults.order));
+    output.integer("duration", state.preferences.defaults.duration_seconds);
     output.close();
 }
 
@@ -1028,20 +1175,9 @@ int panel_state(void*, const HailstoneArgs*, HailstoneOut* out) noexcept {
         output.table();
         output.boolean("open", state.open);
         if (state.open) {
-            output.boolean("ready", ready());
-            output.string("message", state.message);
-            output.boolean("error", state.error);
-            output.string("view", view_name(state.preferences.view));
-            output.boolean("mini", state.preferences.mini);
-            output.integer("selected", static_cast<std::int64_t>(state.selected));
-            output.string("ledger_session", state.session);
-            output.integer("ledger_revision", static_cast<std::int64_t>(state.ledger_revision));
-            emit_announcements(output);
-            output.table("defaults");
-            output.string("duplicate", duplicate_name(state.preferences.defaults.duplicates));
-            output.string("order", order_name(state.preferences.defaults.order));
-            output.integer("duration", state.preferences.defaults.duration_seconds);
-            output.close();
+            emit_main_fields(output, ready());
+            const auto previews = make_previews();
+            emit_announcements(output, chat_allowed(), clipboard_available(), &previews);
             output.array("rounds");
             for (const auto& entry : state.tracker.rounds()) emit_round(output, entry, now, false, false);
             output.close();
@@ -1167,6 +1303,146 @@ std::optional<std::int64_t> integer_arg(const HailstoneArgs* args, std::size_t i
     return value.i;
 }
 
+Panel view_panel(std::optional<std::string_view> name) {
+    if (name == "new") return Panel::New;
+    if (name == "settings") return Panel::Settings;
+    if (name == "ledger") return Panel::Ledger;
+    if (name == "discord") return Panel::Discord;
+    if (name == "results") return Panel::Results;
+    return Panel::Round;
+}
+
+CachedRanking& cached_ranking(const Round& round, std::size_t slot) {
+    auto& cached = main_view.rankings[slot];
+    const bool reordered = cached.id != round.id || cached.revision != round.ranking_revision;
+    if (reordered) {
+        auto standings = round.standings();
+        auto leader = leading_text(round, standings);
+        cached.standings = std::move(standings);
+        cached.leader = std::move(leader);
+        cached.id = round.id;
+        cached.revision = round.ranking_revision;
+        cached.open = round.open();
+        cached.summary.reset();
+    } else if (cached.open != round.open()) {
+        cached.leader = leading_text(round, cached.standings);
+        cached.open = round.open();
+        cached.summary.reset();
+    }
+    return cached;
+}
+
+std::size_t page_number(std::int64_t requested, std::size_t rows) {
+    const auto pages = std::max<std::size_t>(1, (rows + view_page_size - 1) / view_page_size);
+    return static_cast<std::size_t>(std::clamp<std::int64_t>(requested, 1, static_cast<std::int64_t>(pages)));
+}
+
+int panel_view_flags(void*, const HailstoneArgs*, HailstoneOut* out) noexcept {
+    try {
+        Output output(out);
+        output.integer(nullptr, (state.open ? 1 : 0) | (state.incoming.empty() ? 0 : 2));
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int panel_view_state(void*, const HailstoneArgs* args, HailstoneOut* out) noexcept {
+    try {
+        const auto known = integer_arg(args, 0);
+        const auto now = Clock::now();
+        const auto& rounds = state.tracker.rounds();
+        MainStamp stamp;
+        stamp.open = state.open;
+        if (stamp.open) {
+            stamp.panel = view_panel(string_arg(args, 1, 8));
+            stamp.ranked_page = std::clamp<std::int64_t>(integer_arg(args, 2).value_or(1), 1, max_rolls_per_round);
+            stamp.log_page = std::clamp<std::int64_t>(integer_arg(args, 3).value_or(1), 1, max_rolls_per_round);
+            stamp.tracker = state.tracker.revision();
+            stamp.settings = state.view_changes;
+            stamp.ledger = state.ledger_revision;
+            stamp.ready = ready();
+            stamp.chat = chat_allowed();
+            for (std::size_t i = 0; i < rounds.size(); ++i) {
+                stamp.timers[i] = rounds[i].remaining_seconds(now).value_or(-1);
+            }
+            if (stamp.panel == Panel::Settings) {
+                if (!main_view.stamp || !main_view.stamp->open || main_view.stamp->panel != Panel::Settings ||
+                    now >= main_view.next_clipboard_probe) {
+                    main_view.clipboard = clipboard_available();
+                    main_view.next_clipboard_probe = now + std::chrono::milliseconds(100);
+                }
+                stamp.clipboard = main_view.clipboard;
+            }
+        }
+        if (!main_view.stamp || !(*main_view.stamp == stamp)) {
+            main_view.stamp = stamp;
+            main_view.revision = next_view_revision();
+        }
+        Output output(out);
+        if (known && *known == main_view.revision) {
+            output.boolean(nullptr, false);
+            return 1;
+        }
+
+        output.table();
+        output.boolean("open", stamp.open);
+        output.integer("revision", main_view.revision);
+        if (stamp.open) {
+            emit_main_fields(output, stamp.ready);
+            const AnnouncementPreviews* previews = nullptr;
+            if (stamp.panel == Panel::Settings) {
+                const auto& defaults = state.preferences.defaults;
+                const auto matches = [&](const Settings& cached) {
+                    return std::tie(cached.duplicates, cached.order, cached.duration_seconds) ==
+                        std::tie(defaults.duplicates, defaults.order, defaults.duration_seconds);
+                };
+                if (!main_view.previews || !matches(main_view.previews->defaults)) main_view.previews = make_previews();
+                previews = &*main_view.previews;
+            }
+            emit_announcements(output, stamp.chat, stamp.clipboard, previews);
+            output.array("rounds");
+            for (std::size_t i = 0; i < rounds.size(); ++i) {
+                const auto& round = rounds[i];
+                const auto& cached = cached_ranking(round, i);
+                output.table();
+                emit_round_fields(output, round, now, cached.standings.size(), cached.leader, nullptr);
+                output.close();
+            }
+            output.close();
+            if (const auto* round = state.tracker.find(state.selected)) {
+                auto& cached = cached_ranking(*round, static_cast<std::size_t>(round - rounds.data()));
+                const auto entry = round->open() ? state.ledger.end() : find_ledger(ledger_key(round->id));
+                const auto ranked_page = page_number(stamp.ranked_page, cached.standings.size());
+                const auto log_page = page_number(stamp.log_page, round->rolls.size());
+                output.table("current");
+                emit_round_fields(output, *round, now, cached.standings.size(), cached.leader,
+                                  entry == state.ledger.end() ? nullptr : &*entry);
+                output.integer("ranked_total", static_cast<std::int64_t>(cached.standings.size()));
+                output.integer("log_total", static_cast<std::int64_t>(round->rolls.size()));
+                output.integer("ranked_page", static_cast<std::int64_t>(ranked_page));
+                output.integer("log_page", static_cast<std::int64_t>(log_page));
+                if (!cached.standings.empty()) output.integer("leader_value", cached.standings.front().value);
+                if (!round->open() && (stamp.panel == Panel::Round || stamp.panel == Panel::Results)) {
+                    if (!cached.summary) cached.summary = summarize(*round, cached.standings, cached.leader);
+                    output.string("summary", *cached.summary);
+                }
+                if (stamp.panel == Panel::Round && !state.preferences.mini) {
+                    if (state.preferences.view != View::Log)
+                        emit_ranking(output, cached.standings, (ranked_page - 1) * view_page_size, view_page_size);
+                    if (state.preferences.view != View::Ranked)
+                        emit_roll_log(output, *round, (log_page - 1) * view_page_size, view_page_size);
+                }
+                output.close();
+            }
+        }
+        output.close();
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
 int participant_action(const HailstoneArgs* args, HailstoneOut* out, bool pass, Time now) {
     tick_incoming(now);
     const auto id = integer_arg(args, 1);
@@ -1199,6 +1475,7 @@ int participant_action(const HailstoneArgs* args, HailstoneOut* out, bool pass, 
     }
     round->feedback.clear();
     round->waiting_until = now + reply_wait;
+    ++state.incoming_changes;
     host->do_command(host->host, command.c_str());
     return action_reply(out, true, {});
 }
@@ -1242,7 +1519,7 @@ int panel_action(void*, const HailstoneArgs* args, HailstoneOut* out) noexcept {
     try {
         const auto action = string_arg(args, 0, 24);
         if (!action) return 0;
-        if (*action == "incoming") return incoming_snapshot(out, Clock::now());
+        if (*action == "incoming") return incoming_snapshot(out, Clock::now(), integer_arg(args, 1));
         if (*action == "incoming_roll" || *action == "incoming_pass") {
             return participant_action(args, out, *action == "incoming_pass", Clock::now());
         }
@@ -1251,6 +1528,7 @@ int panel_action(void*, const HailstoneArgs* args, HailstoneOut* out) noexcept {
             return 0;
         }
         if (!state.open) return 0;
+        ++state.view_changes;
         if (*action == "announcements") {
             const auto start_mode = string_arg(args, 1, 8);
             const auto start_channel = string_arg(args, 2, 8);
@@ -1380,6 +1658,8 @@ void show_command(void*, const char* args) noexcept {
 }
 
 void unregister() {
+    if (view_registered) host->remove_ui_function(host->host, "view_state");
+    if (flags_registered) host->remove_ui_function(host->host, "view_flags");
     if (report_registered) host->remove_ui_function(host->host, "raid_summary");
     if (ledger_registered) host->remove_ui_function(host->host, "ledger");
     if (action_registered) host->remove_ui_function(host->host, "action");
@@ -1388,6 +1668,7 @@ void unregister() {
     if (panel_command_registered) host->remove_command(host->host, "/dicewatch");
     if (dice_command_registered) host->remove_command(host->host, "/dice");
     dice_command_registered = false;
+    flags_registered = view_registered = false;
     report_registered = ledger_registered = action_registered = model_registered = roll_command_registered = panel_command_registered = false;
 }
 
@@ -1416,6 +1697,14 @@ HAILSTONE_API void InitializePlugin() noexcept {
             unregister();
             if (HAILSTONE_HOST_HAS(host, log)) host->log(host->host, 2, "Dicewatch commands or UI were unavailable.");
             return;
+        }
+        flags_registered = host->add_ui_function(host->host, "view_flags", panel_view_flags, nullptr) != 0;
+        if (flags_registered) {
+            view_registered = host->add_ui_function(host->host, "view_state", panel_view_state, nullptr) != 0;
+            if (!view_registered) {
+                host->remove_ui_function(host->host, "view_flags");
+                flags_registered = false;
+            }
         }
         dice_command_registered = host->add_command(host->host, "/dice", show_command, nullptr) != 0;
         state.initialized = true;

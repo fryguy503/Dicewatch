@@ -233,6 +233,7 @@ StartResult Tracker::start(RoundSpec spec, Settings settings, Time now) {
     round.deadline = deadline_after(settings.duration_seconds, now);
     if (slot == rounds_.end()) rounds_.push_back(std::move(round));
     else *slot = std::move(round);
+    ++revision_;
     return {next_id_++, {}};
 }
 
@@ -250,7 +251,10 @@ bool Tracker::ingest(std::string_view player, Range range, int value, Time now) 
             return entry.status == RollStatus::Passed && same_player(entry.player, player);
         })) return false;
     if (round->rolls.size() >= max_rolls_per_round) {
-        if (round->dropped_rolls < std::numeric_limits<std::size_t>::max()) ++round->dropped_rolls;
+        if (round->dropped_rolls < std::numeric_limits<std::size_t>::max()) {
+            ++round->dropped_rolls;
+            ++revision_;
+        }
         return false;
     }
 
@@ -259,6 +263,8 @@ bool Tracker::ingest(std::string_view player, Range range, int value, Time now) 
     });
     if (previous == rolls.end()) {
         rolls.push_back({std::string(player), value, now, RollStatus::Counted});
+        ++round->ranking_revision;
+        ++revision_;
         return true;
     }
     const auto index = static_cast<std::size_t>(previous - rolls.begin());
@@ -266,7 +272,11 @@ bool Tracker::ingest(std::string_view player, Range range, int value, Time now) 
     const bool replace = policy == DuplicatePolicy::Last ||
         (policy == DuplicatePolicy::Best && better(value, previous->value, round->settings.order));
     rolls.push_back({std::string(player), value, now, replace ? RollStatus::Counted : RollStatus::Duplicate});
-    if (replace) rolls[index].status = RollStatus::Replaced;
+    if (replace) {
+        rolls[index].status = RollStatus::Replaced;
+        ++round->ranking_revision;
+    }
+    ++revision_;
     return true;
 }
 
@@ -279,7 +289,11 @@ bool Tracker::withdraw(RoundId id, std::string_view player, Time now) {
     for (auto& roll : round->rolls) {
         if ((roll.status == RollStatus::Counted || roll.status == RollStatus::Passed) &&
             same_player(roll.player, player)) {
-            roll.status = RollStatus::Passed;
+            if (roll.status != RollStatus::Passed) {
+                roll.status = RollStatus::Passed;
+                ++round->ranking_revision;
+                ++revision_;
+            }
             return true;
         }
     }
@@ -304,6 +318,7 @@ bool Tracker::set_timer(RoundId id, int seconds, Time now) {
         if (round.id == id && round.open() && now >= round.started_at) {
             round.settings.duration_seconds = seconds;
             round.deadline = deadline_after(seconds, now);
+            ++revision_;
             return true;
         }
     }
@@ -341,6 +356,7 @@ void Tracker::finish(Round& round, EndReason reason, Time now) {
     round.end_reason = reason;
     round.deadline.reset();
     ++history_revision_;
+    ++revision_;
 }
 
 } // namespace dicewatch

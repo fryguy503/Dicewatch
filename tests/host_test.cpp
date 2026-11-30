@@ -222,6 +222,7 @@ public:
         CHECK(commands_.count("/dice") == (dice_command_reserved ? 0u : 1u));
         CHECK(functions_.count("state") == 1 && functions_.count("action") == 1);
         CHECK(functions_.count("ledger") == 1 && functions_.count("raid_summary") == 1);
+        CHECK(functions_.count("view_flags") == 1 && functions_.count("view_state") == 1);
     }
 
     void shutdown() {
@@ -293,6 +294,10 @@ void dispatch(std::array<std::uint8_t, 76> payload, int stream = HAILSTONE_STREA
 std::string stock_item_link(std::string_view label = "Greaves of the Vale") {
     // Tag code, five-character item ID and the remaining fixed-width hexadecimal fields.
     return std::string(1, '\x12') + "001BCD" + std::string(50, '0') + std::string(label) + '\x12';
+}
+
+bool unchanged(const Node& node) {
+    return node.kind == Node::Kind::Scalar && std::get_if<bool>(&node.value) && !std::get<bool>(node.value);
 }
 
 void channel(std::string_view sender, std::string_view target, std::uint8_t id, std::string_view text,
@@ -399,6 +404,125 @@ void incoming_participant_round() {
     dispatch(reply(0, 500, 9, "Other"));
     CHECK(rows().back().string("standing") == "behind" && !rows().back().boolean("can_roll"));
     fake.shutdown();
+}
+
+void lean_tracker_views() {
+    TestProfile profile;
+    FakeHost fake(profile.directory);
+    fake.initialize();
+    const auto flags = [&] { return std::get<std::int64_t>(fake.value("view_flags").value); };
+    const auto read = [&](std::int64_t known = 0, const char* panel = "round", std::int64_t ranked = 1, std::int64_t log = 1) {
+        return fake.value("view_state", {known, std::string(panel), ranked, log});
+    };
+    CHECK(flags() == 0);
+    const auto hidden = read();
+    CHECK(!hidden.boolean("open") && hidden.integer("revision") > 0 && hidden.fields.size() == 2);
+    CHECK(unchanged(read(hidden.integer("revision"))));
+    CHECK(fake.model().fields.size() == 1 && !fake.model().boolean("open"));
+    fake.command("/itemroll", "200 Paged trophy");
+    fake.action({std::string("layout"), std::string("both"), false});
+    CHECK(flags() == 1);
+    const auto empty = read(hidden.integer("revision"));
+    CHECK(empty.boolean("open") && empty.boolean("ready") && !empty.fields.count("history"));
+    CHECK(empty.at("announcements").fields.count("start_mode") && !empty.at("announcements").fields.count("start_preview"));
+    CHECK(empty.at("current").integer("ranked_total") == 0 && !empty.at("current").fields.count("leader_value"));
+    const auto id = empty.integer("selected");
+    for (std::uint32_t i = 1; i <= 19; ++i) {
+        const auto name = std::string("Raider") + static_cast<char>('A' + i);
+        dispatch(reply(0, 200, i, name));
+    }
+    const auto paged = read(empty.integer("revision"), "round", 2, 3);
+    const auto page_revision = paged.integer("revision");
+    const auto& current = paged.at("current");
+    CHECK(page_revision > empty.integer("revision") && current.integer("ranked_total") == 19 &&
+          current.integer("log_total") == 19 && current.integer("leader_value") == 19);
+    CHECK(current.integer("ranked_page") == 2 && current.integer("log_page") == 3);
+    CHECK(current.at("ranked").items.size() == 8 && current.at("ranked").items.front().integer("rank") == 9 &&
+          current.at("log").items.size() == 3 && current.at("log").items.front().integer("value") == 3);
+    CHECK(unchanged(read(page_revision, "round", 2, 3)));
+    const auto legacy = fake.model();
+    CHECK(legacy.fields.count("history") && legacy.at("current").at("ranked").items.size() == 19 &&
+          legacy.at("current").at("log").items.size() == 19 && legacy.at("announcements").fields.count("award_preview"));
+    const auto clamped = read(page_revision, "round", 999, -4);
+    CHECK(clamped.at("current").integer("ranked_page") == 3 && clamped.at("current").integer("log_page") == 1);
+    fake.action({std::string("timer"), id, std::int64_t(60)});
+    CHECK(read().at("current").integer("remaining") == 60);
+    const auto settings = read(clamped.integer("revision"), "settings");
+    CHECK(settings.at("announcements").fields.count("start_preview") &&
+          settings.at("announcements").fields.count("clipboard_available") && !settings.at("current").fields.count("ranked"));
+    fake.capabilities &= ~HAILSTONE_CAP_COMMANDS;
+    CHECK(!read(settings.integer("revision"), "settings").boolean("ready"));
+    fake.capabilities |= HAILSTONE_CAP_COMMANDS;
+    fake.action({std::string("end"), id});
+    const auto closed = read();
+    CHECK(closed.at("current").boolean("closed") && closed.at("current").string("leader").find("Winner: ") == 0 &&
+          closed.at("current").fields.count("summary") && closed.at("current").fields.count("key"));
+    CHECK(read(closed.integer("revision"), "results").at("current").fields.count("summary"));
+    fake.action({std::string("layout"), std::string("both"), true});
+    const auto mini = read();
+    CHECK(mini.boolean("mini") && !mini.at("current").fields.count("ranked") && !mini.at("current").fields.count("log") &&
+          mini.at("current").integer("log_total") == 19 && mini.at("current").fields.count("summary"));
+    fake.command("/dicewatch", "hide");
+    CHECK(flags() == 0 && !read(mini.integer("revision")).boolean("open"));
+}
+
+void conditional_incoming_views() {
+    using namespace dicewatch;
+    TestProfile profile;
+    FakeHost fake(profile.directory);
+    fake.capabilities |= HAILSTONE_CAP_CHAT;
+    fake.initialize();
+    const auto flags = [&] { return std::get<std::int64_t>(fake.value("view_flags").value); };
+    const auto read = [&](std::int64_t revision = 0) {
+        return fake.value("action", {std::string("incoming"), revision});
+    };
+    const auto initial = read();
+    CHECK(flags() == 0 && initial.at("rounds").items.empty());
+    CHECK(unchanged(read(initial.integer("content_revision"))));
+
+    Tracker organizer;
+    const auto round = organizer.start(*parse_itemroll("200-1000 Trophy").spec, {}, Clock::now());
+    CHECK(round.id != 0);
+    const std::string token = "1234567890abcdef12345678";
+    channel("Wren", {}, 15, incoming_opening_announcement(*organizer.find(round.id), token).plain);
+    const auto opened = read(initial.integer("content_revision"));
+    const auto notice_revision = opened.integer("revision");
+    const auto id = opened.at("rounds").items.front().integer("id");
+    CHECK(flags() == 2 && opened.at("rounds").items.front().boolean("can_roll"));
+    CHECK(unchanged(read(opened.integer("content_revision"))));
+    CHECK(fake.value("action", {std::string("incoming")}).at("rounds").items.size() == 1);
+
+    fake.command("/itemroll", "200-1000 Conflicting range");
+    const auto conflict = read(opened.integer("content_revision"));
+    CHECK(flags() == 3 && conflict.integer("revision") == notice_revision &&
+          !conflict.at("rounds").items.front().boolean("can_roll"));
+    CHECK(!fake.value("action", {std::string("incoming_roll"), id}).boolean("ok"));
+    fake.action({std::string("end"), fake.model().integer("selected")});
+    const auto ready = read(conflict.integer("content_revision"));
+    CHECK(ready.at("rounds").items.front().boolean("can_roll") && ready.integer("revision") == notice_revision);
+    CHECK(fake.value("action", {std::string("incoming_roll"), id}).boolean("ok"));
+    const auto pending = read(ready.integer("content_revision"));
+    CHECK(pending.at("rounds").items.front().string("state") == "rolling");
+    dispatch(reply(200, 1000, 847, "Trust"));
+    const auto rolled = read(pending.integer("content_revision"));
+    CHECK(rolled.at("rounds").items.front().boolean("can_pass"));
+    fake.capabilities &= ~HAILSTONE_CAP_CHAT;
+    const auto revoked = read(rolled.integer("content_revision"));
+    CHECK(!revoked.at("rounds").items.front().boolean("can_pass") && revoked.integer("revision") == notice_revision);
+    CHECK(!fake.value("action", {std::string("incoming_pass"), id}).boolean("ok"));
+    fake.capabilities |= HAILSTONE_CAP_CHAT;
+    CHECK(fake.value("action", {std::string("incoming_pass"), id}).boolean("ok"));
+    channel("Wren", {}, 15, *incoming_pass_reply_text("Trust", {token, IncomingPassKind::Accepted}));
+    const auto passed = read(revoked.integer("content_revision"));
+    CHECK(passed.at("rounds").items.front().string("state") == "passed" && passed.integer("revision") == notice_revision);
+    channel("Wren", {}, 15, *incoming_update_text({token, 1, 0, 900, "Fenwick", false}));
+    fake.command("/dicewatch", "hide");
+    const auto closed = read(passed.integer("content_revision"));
+    CHECK(flags() == 2 && !closed.at("rounds").items.front().boolean("open") && closed.integer("revision") == notice_revision);
+    CHECK(unchanged(read(closed.integer("content_revision"))));
+    fake.game_state = GAMESTATE_CHARSELECT;
+    SetGameState(GAMESTATE_CHARSELECT);
+    CHECK(flags() == 0 && read(closed.integer("content_revision")).at("rounds").items.empty());
 }
 
 void incoming_host_withdrawal() {
@@ -800,6 +924,7 @@ void linked_announcement_delivery() {
 int main() {
     try {
         commands_roll_packets_and_ui();
+        lean_tracker_views();
         reserved_dice_command();
         zone_and_capability_changes();
         preferences();
@@ -807,6 +932,7 @@ int main() {
         announcement_settings_and_delivery();
         linked_announcement_delivery();
         incoming_participant_round();
+        conditional_incoming_views();
         incoming_host_withdrawal();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

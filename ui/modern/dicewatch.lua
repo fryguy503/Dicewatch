@@ -12,22 +12,53 @@ local chat_commands = { raid = "/rs", group = "/g", guild = "/gu", say = "/say" 
 local settings_tabs = { { "announce", "Announcements" }, { "defaults", "Round defaults" } }
 local timer_presets = { 0, 10, 30, 60 }
 local page_size = 8
+local empty = {}
 
 local panel = "round"
 local draft, active_id, pending_start
 local timer_edit, timer_text
 local pages = { ranked = 1, log = 1 }
 local snapshot, refresh_at = nil, 0
+local snapshot_panel, snapshot_ranked, snapshot_log
+local refresh_snapshot = false
 local ledger = { filter = "", view = "ranked", pages = { ranked = 1, log = 1 }, refresh_at = 0 }
 local discord = { page = 1 }
 local settings_tab = "announce"
 local announcement_draft, announcement_feedback
 local award_feedback
-local notice_view = {}
+local notice_view
 local incoming = { refresh_at = 0, mini = false }
+local bridge, flags
+local flags_at, lean = 0, nil
+
+local function view_bridge(now)
+  if now >= flags_at or now + 0.1 < flags_at then
+    flags_at = now + 0.1
+    if not bridge then
+      local find = hs and hs.Plugin
+      local plugin = type(find) == "function" and find("dicewatch")
+      if plugin then
+        -- The host's bound methods dispatch to the current owner on every call.
+        bridge = { action = plugin.action, state = plugin.state, ledger = plugin.ledger,
+          raid_summary = plugin.raid_summary, view_flags = plugin.view_flags, view_state = plugin.view_state }
+      end
+    end
+    if bridge and lean ~= false then
+      local value = bridge.view_flags and bridge.view_flags()
+      if math.type(value) == "integer" then
+        flags, lean = value, true
+      elseif lean then
+        bridge, flags, lean = nil, nil, nil
+      else
+        flags, lean = nil, false
+      end
+    end
+  end
+  return bridge, flags
+end
 
 local function act(plugin, ...)
-  refresh_at = 0
+  refresh_at, flags_at, refresh_snapshot = 0, 0, true
   return plugin.action(...)
 end
 
@@ -183,7 +214,8 @@ local function time_text(seconds)
 end
 
 local function range_text(round)
-  return string.format("%d–%d", round.low, round.high)
+  if not round.ui_range then round.ui_range = string.format("%d–%d", round.low, round.high) end
+  return round.ui_range
 end
 
 local function seconds_input(id, text, width)
@@ -226,22 +258,33 @@ local function open_ledger(key)
   if key then ledger.key, ledger.filter = key, "" end
 end
 
+local function card_rounds(state)
+  if state.ui_cards then return state.ui_cards end
+  local rounds = {}
+  for _, round in ipairs(state.rounds or empty) do
+    if not round.closed or round.id == state.selected then rounds[#rounds + 1] = round end
+  end
+  state.ui_cards = rounds
+  return rounds
+end
+
 local function round_picker(plugin, state, width)
   local selected = state.current
   ui.SetNextItemWidth(width)
   local preview = "Select a round"
   if selected then
-    preview = range_text(selected) .. " · " .. selected.label
+    if not selected.ui_picker then selected.ui_picker = range_text(selected) .. " · " .. selected.label end
+    preview = selected.ui_picker
   end
   if ui.BeginCombo("##active-round", preview) then
-    for _, round in ipairs(state.rounds or {}) do
-      if not round.closed or round.id == state.selected then
+    for _, round in ipairs(card_rounds(state)) do
+      if not round.ui_option then
         local label = tostring(round.label or ""):gsub("#", "＃")
         local detail = round.closed and round.status or round.remaining >= 0 and time_text(round.remaining) or "Rolling"
-        local entry = string.format("%s · %s · %s##round%d", range_text(round), label, detail, round.id)
-        if ui.Selectable(entry, round.id == state.selected) and round.id ~= state.selected then
-          act(plugin, "select", round.id)
-        end
+        round.ui_option = string.format("%s · %s · %s##round%d", range_text(round), label, detail, round.id)
+      end
+      if ui.Selectable(round.ui_option, round.id == state.selected) and round.id ~= state.selected then
+        act(plugin, "select", round.id)
       end
     end
     ui.EndCombo()
@@ -291,14 +334,18 @@ local function round_card(round, id, selected, width, height, scale, detail, too
   local inset = 7 * scale
   local _, line = ui.CalcTextSize("Ag")
   if not detail then
-    if round.closed then
-      detail = round.status
-    elseif round.remaining >= 0 then
-      detail = time_text(round.remaining)
-      if ui.CalcTextSize(detail .. " left") <= width - 2 * inset then detail = detail .. " left" end
-    else
-      detail = string.format("%d %s", round.total, round.total == 1 and "roll" or "rolls")
+    if not round.ui_detail then
+      if round.closed then
+        round.ui_detail = round.status
+      elseif round.remaining >= 0 then
+        round.ui_detail = time_text(round.remaining)
+        round.ui_time_left = round.ui_detail .. " left"
+      else
+        round.ui_detail = string.format("%d %s", round.total, round.total == 1 and "roll" or "rolls")
+      end
     end
+    detail = round.ui_time_left and ui.CalcTextSize(round.ui_time_left) <= width - 2 * inset
+      and round.ui_time_left or round.ui_detail
   end
   clipped_text(x + inset, y + 5 * scale, width - 2 * inset, line, selected and accent or ink, range_text(round))
   clipped_text(x + inset, y + line + 7 * scale, width - 2 * inset, line, ink, round.label)
@@ -314,17 +361,12 @@ end
 local function card_layout(available, scale)
   local columns = available >= 416 * scale and 4 or available >= 208 * scale and 2 or 1
   local _, line = ui.CalcTextSize("Ag")
-  return { columns = columns, height = 3 * line + 13 * scale, gap = 6 * scale, scale = scale }
+  return columns, 3 * line + 13 * scale, 6 * scale
 end
 
-local function card_grid(rounds, layout, first, last, draw)
+local function card_width(count, columns, gap, scale)
   local available = ui.GetContentRegionAvail()
-  local width = #rounds == 1 and math.min(available, 228 * layout.scale)
-    or (available - (layout.columns - 1) * layout.gap) / layout.columns
-  for index = first, last do
-    if (index - first) % layout.columns ~= 0 then ui.SameLine(0, layout.gap) end
-    draw(rounds[index], width, layout.height)
-  end
+  return count == 1 and math.min(available, 228 * scale) or (available - (columns - 1) * gap) / columns
 end
 
 local function round_cards(plugin, state, scale)
@@ -335,24 +377,25 @@ local function round_cards(plugin, state, scale)
   if available >= 159 * scale then ui.SameLine(left + available - button_width) end
   if styled_button("+ Round", button_width, 0, flat_colors) then open_form("new", state.defaults or {}) end
 
-  local rounds = {}
-  for _, round in ipairs(state.rounds or {}) do
-    if not round.closed or round.id == state.selected then rounds[#rounds + 1] = round end
-  end
+  local rounds = card_rounds(state)
   if #rounds == 0 then
     ui.TextDisabled("No open rounds")
     return
   end
 
-  local layout = card_layout(available, scale)
-  local scrolling = #rounds > layout.columns * 2
-  if scrolling then ui.BeginChild("##round-cards", 0, 2 * layout.height + layout.gap, false) end
-  card_grid(rounds, layout, 1, #rounds, function(round, width, height)
-    local selected = round.id == state.selected
-    if round_card(round, "##round" .. round.id, selected, width, height, scale) and not selected then
-      act(plugin, "select", round.id)
+  local columns, height, gap = card_layout(available, scale)
+  local scrolling = #rounds > columns * 2
+  if not scrolling or ui.BeginChild("##round-cards", 0, 2 * height + gap, false) then
+    local width = card_width(#rounds, columns, gap, scale)
+    for index, round in ipairs(rounds) do
+      if (index - 1) % columns ~= 0 then ui.SameLine(0, gap) end
+      local selected = round.id == state.selected
+      if not round.ui_card then round.ui_card = "##round" .. round.id end
+      if round_card(round, round.ui_card, selected, width, height, scale) and not selected then
+        act(plugin, "select", round.id)
+      end
     end
-  end)
+  end
   if scrolling then ui.EndChild() end
 end
 
@@ -364,9 +407,11 @@ local function round_controls(plugin, round, scale, compact)
     return
   end
 
-  local preview = round.remaining >= 0 and ("Auto " .. time_text(round.remaining)) or "Auto end"
+  if not round.ui_timer then
+    round.ui_timer = round.remaining >= 0 and ("Auto " .. time_text(round.remaining)) or "Auto end"
+  end
   ui.SetNextItemWidth(111 * scale)
-  if ui.BeginCombo("##auto-end", preview) then
+  if ui.BeginCombo("##auto-end", round.ui_timer) then
     for _, seconds in ipairs(timer_presets) do
       if ui.Selectable(seconds == 0 and "Off" or (seconds .. " seconds"), seconds == 0 and round.remaining < 0) then
         timer_edit = nil
@@ -422,62 +467,86 @@ local function award_status(round)
   end
 end
 
+local roll_geometry = {}
+
+local function roll_row(first, player, value, status, selected, heading)
+  local g = roll_geometry
+  local x, y = ui.GetCursorScreenPos()
+  local text_y = y + (g.height - g.line) / 2
+  if selected then rectangle(x, y, g.width, g.height, emphasis) end
+  local right = x + g.width - g.inset - g.status
+  local value_width = ui.CalcTextSize(value)
+  clipped_text(x + g.inset, text_y, g.first - g.inset, g.line, muted, first)
+  clipped_text(x + g.first, text_y, g.width - g.first - g.value - g.status - 2 * g.inset,
+    g.line, heading and muted or ink, player)
+  draw_text(right - value_width, text_y, heading and muted or (selected and accent or ink), value)
+  if g.status > 0 then clipped_text(right + g.inset * 2, text_y, g.status - g.inset, g.line, muted, status) end
+  rectangle(x, y + g.height - 1, g.width, 1, rule)
+  ui.Dummy(g.width, g.step)
+end
+
 local function roll_table(plugin, round, key, show_heading, scale, width, pagination)
   local ranked = key == "ranked"
-  local ranked_entries = round.ranked or {}
-  local entries = ranked and ranked_entries or (round.log or {})
-  local leader_roll = ranked_entries[1] and ranked_entries[1].value
+  local ranked_entries = round.ranked or empty
+  local entries = ranked and ranked_entries or (round.log or empty)
+  local leader_roll = round.leader_value or (ranked_entries[1] and ranked_entries[1].value)
+  local total = ranked and round.ranked_total or round.log_total
+  local supplied_page = ranked and round.ranked_page or round.log_page
   local can_award = round.closed and type(round.key) == "string" and round.key ~= ""
+  pagination = pagination or pages
   if show_heading then ui.Text(ranked and "Ranked" or "Roll log") end
   if #entries == 0 then
+    pagination[key] = 1
     ui.TextDisabled(ranked and "No eligible rolls yet" or "No rolls yet")
     if show_heading then ui.Dummy(width, 0) end
     return
   end
 
-  local max_page = math.ceil(#entries / page_size)
-  pagination = pagination or pages
-  local page = math.min(pagination[key], max_page)
+  local max_page = math.ceil((total or #entries) / page_size)
+  local page = supplied_page or math.min(pagination[key], max_page)
   local _, line = ui.CalcTextSize("Ag")
-  local inset = 6 * scale
-  local first_col = 47 * scale
-  local roll_col = 45 * scale
-  local status_col = ranked and 0 or math.min(width * 0.32, 87 * scale)
-  local row_height = line + 8 * scale
-  local function row(first, player, value, status, selected, heading)
-    local x, y = ui.GetCursorScreenPos()
-    local text_y = y + (row_height - line) / 2
-    if selected then rectangle(x, y, width, row_height, emphasis) end
-    local right = x + width - inset - status_col
-    local value_width = ui.CalcTextSize(value)
-    clipped_text(x + inset, text_y, first_col - inset, line, muted, first)
-    clipped_text(x + first_col, text_y, width - first_col - roll_col - status_col - 2 * inset,
-      line, heading and muted or ink, player)
-    draw_text(right - value_width, text_y, heading and muted or (selected and accent or ink), value)
-    if not ranked then clipped_text(right + inset * 2, text_y, status_col - inset, line, muted, status) end
-    rectangle(x, y + row_height - 1, width, 1, rule)
-    ui.Dummy(width, row_height - 4 * scale)
-  end
-  row(ranked and "Rank" or "Time", "Player", "Roll", "Status", false, true)
-  for index = (page - 1) * page_size + 1, math.min(page * page_size, #entries) do
+  local g = roll_geometry
+  g.width, g.line, g.inset, g.first, g.value = width, line, 6 * scale, 47 * scale, 45 * scale
+  g.status = ranked and 0 or math.min(width * 0.32, 87 * scale)
+  g.height, g.step = line + 8 * scale, line + 4 * scale
+  local offset = (page - 1) * page_size
+  local first = supplied_page and 1 or offset + 1
+  local last = supplied_page and #entries or math.min(page * page_size, #entries)
+  roll_row(ranked and "Rank" or "Time", "Player", "Roll", "Status", false, true)
+  for index = first, last do
     local entry = entries[index]
     local leading = ranked and entry.rank == 1 or (entry.status == "Counted" and entry.value == leader_roll)
-    row(ranked and tostring(entry.rank) or time_text(entry.time), entry.player, tostring(entry.value),
-      entry.status or "", leading, false)
-    if can_award and ui.BeginPopupContextItem("##award-" .. round.key .. "-" .. key .. "-" .. index) then
-      ui.TextDisabled(entry.player)
-      if ui.MenuItem("Award", false, entry.player ~= round.recipient) then save_award(plugin, round, entry.player) end
-      ui.EndPopup()
+    if not entry.ui_first then
+      entry.ui_first = ranked and tostring(entry.rank) or time_text(entry.time)
+      entry.ui_value = tostring(entry.value)
+    end
+    roll_row(entry.ui_first, entry.player, entry.ui_value, entry.status or "", leading, false)
+    if can_award then
+      if not entry.ui_award then
+        local original = supplied_page and offset + index or index
+        entry.ui_award = "##award-" .. round.key .. "-" .. key .. "-" .. original
+      end
+      if ui.BeginPopupContextItem(entry.ui_award) then
+        ui.TextDisabled(entry.player)
+        if ui.MenuItem("Award", false, entry.player ~= round.recipient) then save_award(plugin, round, entry.player) end
+        ui.EndPopup()
+      end
     end
   end
   if max_page > 1 then
-    if action_button("Prev##" .. key, page > 1) then page = page - 1 end
+    if action_button(ranked and "Prev##ranked" or "Prev##log", page > 1) then page = page - 1 end
     ui.SameLine()
     ui.TextDisabled(string.format("%d/%d", page, max_page))
     ui.SameLine()
-    if action_button("Next##" .. key, page < max_page) then page = page + 1 end
+    if action_button(ranked and "Next##ranked" or "Next##log", page < max_page) then page = page + 1 end
   end
   pagination[key] = page
+end
+
+local function heading_line(width, line, shade, text)
+  local x, y = ui.GetCursorScreenPos()
+  clipped_text(x, y, width, line, shade, text)
+  ui.Dummy(width, line)
 end
 
 local function round_heading(plugin, round, scale, compact)
@@ -487,22 +556,21 @@ local function round_heading(plugin, round, scale, compact)
   local beside = width >= actions_width + (compact and 130 or 165) * scale and (not round.closed or compact)
   local info_width = beside and width - actions_width - gap or width
   local _, line = ui.CalcTextSize("Ag")
-  local function info(shade, text)
-    local x, y = ui.GetCursorScreenPos()
-    clipped_text(x, y, info_width, line, shade, text)
-    ui.Dummy(info_width, line)
-  end
+  if not round.ui_heading then round.ui_heading = "●  " .. round.status:upper() end
   ui.BeginGroup()
-  info(round.closed and muted or good, "●  " .. round.status:upper())
+  heading_line(info_width, line, round.closed and muted or good, round.ui_heading)
   if compact then
-    if round.leader and round.leader ~= "" then info(accent, round.leader) end
+    if round.leader and round.leader ~= "" then heading_line(info_width, line, accent, round.leader) end
   else
-    info(ink, round.label)
-    local rule_text = range_text(round)
-    if round.order == "high" then rule_text = rule_text .. " · High wins" end
-    if round.order == "low" then rule_text = rule_text .. " · Low wins" end
-    if round.linked then rule_text = rule_text .. " · Linked item" end
-    info(muted, rule_text)
+    heading_line(info_width, line, ink, round.label)
+    if not round.ui_rule_text then
+      local text = range_text(round)
+      if round.order == "high" then text = text .. " · High wins" end
+      if round.order == "low" then text = text .. " · Low wins" end
+      if round.linked then text = text .. " · Linked item" end
+      round.ui_rule_text = text
+    end
+    heading_line(info_width, line, muted, round.ui_rule_text)
   end
   ui.EndGroup()
   if beside then ui.SameLine(0, gap) end
@@ -513,8 +581,11 @@ end
 local function round_views(plugin, state, round, scale)
   local view = state.view or "ranked"
   local width = ui.GetContentRegionAvail()
-  local excluded = round.total - round.counted
-  local excluded_text = excluded > 0 and string.format("%d excluded", excluded) or ""
+  if not round.ui_excluded then
+    local excluded = round.total - round.counted
+    round.ui_excluded = excluded > 0 and string.format("%d excluded", excluded) or ""
+  end
+  local excluded_text = round.ui_excluded
   local left = ui.GetCursorPos()
   for index, choice in ipairs(views) do
     if index > 1 then ui.SameLine(0, 4 * scale) end
@@ -560,9 +631,12 @@ local function round_footer(round, scale)
   local left = ui.GetCursorPos()
   local has_result = round.closed and type(round.summary) == "string" and round.summary ~= ""
   local button_width = 68 * scale
-  local summary = round.closed and round.leader and round.leader ~= "" and round.leader
-    or string.format("%d %s · %d %s", round.counted, round.counted == 1 and "player" or "players",
-      round.total, round.total == 1 and "roll" or "rolls")
+  if not round.ui_summary then
+    round.ui_summary = round.closed and round.leader and round.leader ~= "" and round.leader
+      or string.format("%d %s · %d %s", round.counted, round.counted == 1 and "player" or "players",
+        round.total, round.total == 1 and "roll" or "rolls")
+  end
+  local summary = round.ui_summary
   if has_result and ui.CalcTextSize(summary) + button_width + 10 * scale <= available then
     ui.TextDisabled(summary)
     ui.SameLine(left + available - button_width)
@@ -706,11 +780,11 @@ end
 
 local function announcement_notice(plugin, notice, scale, compact)
   if type(notice) ~= "table" or type(notice.message) ~= "string" or notice.message == "" then
-    notice_view = {}
+    notice_view = nil
     return
   end
   local blocked = notice.kind == "blocked"
-  if notice_view.revision ~= notice.revision or notice_view.message ~= notice.message then
+  if not notice_view or notice_view.revision ~= notice.revision or notice_view.message ~= notice.message then
     notice_view = { revision = notice.revision, message = notice.message, expanded = blocked and not compact }
   end
   ui.Separator()
@@ -782,53 +856,68 @@ local function load_ledger(plugin, state)
 end
 
 local function session_options(data, all_sessions)
-  local options = all_sessions and { { "", "All sessions" } } or {}
-  for _, session in ipairs(data.sessions or {}) do
-    options[#options + 1] = { session.key, session.label }
+  if not data.ui_sessions then
+    local options, combined, index = {}, {{ "", "All sessions" }}, {}
+    for _, session in ipairs(data.sessions or empty) do
+      local option = { session.key, session.label }
+      options[#options + 1], combined[#combined + 1], index[session.key] = option, option, true
+    end
+    data.ui_sessions, data.ui_all_sessions, data.ui_session_keys = options, combined, index
   end
-  return options
+  return all_sessions and data.ui_all_sessions or data.ui_sessions
 end
 
-local function session_exists(options, key)
-  for _, option in ipairs(options) do
-    if option[1] == key then return true end
+local function ledger_entries(data)
+  if ledger.entries_data ~= data or ledger.entries_filter ~= ledger.filter then
+    local entries, indices = {}, {}
+    for _, entry in ipairs(data.entries or empty) do
+      if ledger.filter == "" or entry.session == ledger.filter then
+        entries[#entries + 1] = entry
+        indices[entry.key] = #entries
+      end
+    end
+    ledger.entries_data, ledger.entries_filter = data, ledger.filter
+    ledger.entries, ledger.indices = entries, indices
   end
-  return false
+  return ledger.entries, ledger.indices
 end
 
 local function record_cards(data, scale)
-  local entries, selected_index = {}, 1
-  for _, entry in ipairs(data.entries or {}) do
-    if ledger.filter == "" or entry.session == ledger.filter then
-      entries[#entries + 1] = entry
-      if entry.key == ledger.key then selected_index = #entries end
-    end
-  end
+  local entries, indices = ledger_entries(data)
+  local selected_index = indices[ledger.key] or 1
   if #entries == 0 then
     ui.TextDisabled("No completed rounds for this selection.")
     return nil
   end
 
-  local layout = card_layout(ui.GetContentRegionAvail(), scale)
-  local per_page = layout.columns * 2
+  local columns, height, gap = card_layout(ui.GetContentRegionAvail(), scale)
+  local width = card_width(#entries, columns, gap, scale)
+  local per_page = columns * 2
   local page = (selected_index - 1) // per_page + 1
   local page_count = math.ceil(#entries / per_page)
   local first = (page - 1) * per_page + 1
   local chosen = entries[selected_index]
   local selected_key = chosen.key
-  card_grid(entries, layout, first, math.min(first + per_page - 1, #entries), function(entry, width, height)
-    local recipient = entry.recipient or ""
-    local award = recipient ~= "" and ("Awarded to " .. recipient) or "Unawarded"
-    local detail = award
-    if entry.date and entry.date ~= "" then
-      local date = entry.date:match("^%d%d%d%d%-(%d%d%-%d%d %d%d:%d%d)$") or entry.date
-      local full = date .. " · " .. award
-      detail = ui.CalcTextSize(full) <= width - 14 * scale and full or date
+  for i = first, math.min(first + per_page - 1, #entries) do
+    if (i - first) % columns ~= 0 then ui.SameLine(0, gap) end
+    local entry = entries[i]
+    if not entry.ui_card then
+      local recipient = entry.recipient or ""
+      entry.ui_awarded = recipient ~= "" and ("Awarded to " .. recipient) or "Unawarded"
+      entry.ui_card = "##ledger-round-" .. entry.key
+      if entry.date and entry.date ~= "" then
+        entry.ui_date = entry.date:match("^%d%d%d%d%-(%d%d%-%d%d %d%d:%d%d)$") or entry.date
+        entry.ui_full_detail = entry.ui_date .. " · " .. entry.ui_awarded
+      end
     end
-    if round_card(entry, "##ledger-round-" .. entry.key, entry.key == selected_key, width, height, scale, detail, award) then
+    local detail = entry.ui_awarded
+    if entry.ui_date then
+      detail = ui.CalcTextSize(entry.ui_full_detail) <= width - 14 * scale and entry.ui_full_detail or entry.ui_date
+    end
+    if round_card(entry, entry.ui_card, entry.key == selected_key, width, height, scale, detail, entry.ui_awarded) then
       chosen = entry
     end
-  end)
+  end
   if page_count > 1 then
     local previous = action_button("Prev##ledger-rounds-page", page > 1)
     ui.SameLine()
@@ -878,7 +967,7 @@ local function ledger_panel(plugin, state, scale)
   local data = load_ledger(plugin, state)
   if type(data.error) == "string" and data.error ~= "" then wrap_tint(warning, data.error) end
   local sessions = session_options(data, true)
-  if not session_exists(sessions, ledger.filter) then ledger.filter = "" end
+  if ledger.filter ~= "" and not data.ui_session_keys[ledger.filter] then ledger.filter = "" end
   local width = ui.GetContentRegionAvail()
   local export_width = 135 * scale
   local inline = width >= 265 * scale
@@ -929,8 +1018,8 @@ local function discord_panel(plugin, state, scale)
     ui.TextDisabled("No completed sessions available.")
     return
   end
-  if not session_exists(options, discord.session) then
-    discord.session = session_exists(options, data.current_session) and data.current_session or options[1][1]
+  if not data.ui_session_keys[discord.session] then
+    discord.session = data.ui_session_keys[data.current_session] and data.current_session or options[1][1]
     discord.pages, discord.page = nil, 1
   end
   local selected = basic_combo("##discord-session", discord.session, options, -1)
@@ -976,7 +1065,7 @@ end
 
 local function incoming_action(plugin, action, round)
   local reply = plugin.action(action, round.id)
-  incoming.refresh_at = 0
+  incoming.refresh_at, flags_at = 0, 0
   if type(reply) ~= "table" or not reply.ok then
     local fallback = action == "incoming_roll" and "Could not submit the roll." or "Could not pass on this roll."
     incoming_feedback(round, type(reply) == "table" and reply.message or fallback)
@@ -1022,17 +1111,30 @@ local function incoming_round(plugin, round, scale)
   local width = ui.GetContentRegionAvail()
   local left = ui.GetCursorPos()
   local gap = 6 * scale
-  local timer = not round.open and "Closed"
-    or round.time_left >= 0 and time_text(round.time_left) .. " left" or "Open"
-  timer = "●  " .. timer
+  if not round.ui_timer then
+    local timer = not round.open and "Closed"
+      or round.time_left >= 0 and time_text(round.time_left) .. " left" or "Open"
+    round.ui_timer = "●  " .. timer
+    round.ui_host = round.host .. " · " .. round.channel
+    round.ui_result = round.value >= 0 and ("Rolled " .. round.value) or nil
+    round.ui_rule_text = range_text(round) .. (round.order == "low" and " · Low wins" or " · High wins")
+    local rank = round.order == "low" and "Lowest roll" or "Highest roll"
+    local detail = rank .. " —"
+    if round.highest >= 0 then
+      detail = rank .. " " .. round.highest
+      if round.highest_player ~= "" then detail = detail .. " · " .. round.highest_player end
+    end
+    round.ui_rank_detail = detail
+  end
+  local timer = round.ui_timer
   local timer_width = ui.CalcTextSize(timer)
   local inline_timer = width >= timer_width + 110 * scale
   inspect_incoming_item(round, inline_timer and width - timer_width - gap or width, scale)
   if inline_timer then ui.SameLine(left + width - timer_width) end
   tint(round.open and good or muted, timer)
-  incoming_text(round.host .. " · " .. round.channel, width, muted)
+  incoming_text(round.ui_host, width, muted)
 
-  local result = round.value >= 0 and ("Rolled " .. round.value) or nil
+  local result = round.ui_result
   local standing = round.state == "rolled" and incoming_standings[round.standing]
   local pass_text = round.state == "passed" and "Passed" or round.state == "passing" and "Passing…"
     or round.open and round.state == "rolled" and result and "Pass" or nil
@@ -1050,16 +1152,9 @@ local function incoming_round(plugin, round, scale)
   if result_width > 0 and pass_width > 0 then actions_width = actions_width + gap end
   local inline_actions = actions_width > 0 and width >= actions_width + 134 * scale
   local detail_width = inline_actions and width - actions_width - gap or width
-  local rank = round.order == "low" and "Lowest roll" or "Highest roll"
-  local detail = rank .. " —"
-  if round.highest >= 0 then
-    detail = rank .. " " .. round.highest
-    if round.highest_player ~= "" then detail = detail .. " · " .. round.highest_player end
-  end
-
   ui.BeginGroup()
-  incoming_text(range_text(round) .. (round.order == "low" and " · Low wins" or " · High wins"), detail_width, muted)
-  incoming_text(detail, detail_width, ink)
+  incoming_text(round.ui_rule_text, detail_width, muted)
+  incoming_text(round.ui_rank_detail, detail_width, ink)
   ui.EndGroup()
   if inline_actions then ui.SameLine(left + width - actions_width) end
 
@@ -1094,15 +1189,18 @@ local function incoming_round(plugin, round, scale)
 end
 
 ui.window(incoming_window, function()
-  local plugin = hs.Plugin("dicewatch")
-  if not plugin then
-    incoming = { refresh_at = 0, mini = false }
+  local now = ui.GetTime()
+  local plugin, mask = view_bridge(now)
+  if not plugin or not plugin.action or (mask and mask & 2 == 0) then
+    incoming.snapshot, incoming.revision, incoming.feedback = nil, nil, nil
+    incoming.refresh_at, incoming.mini = 0, false
     return
   end
-  local now = ui.GetTime()
   if now >= incoming.refresh_at then
     incoming.refresh_at = now + 0.2
-    incoming.snapshot = plugin.action("incoming")
+    local known = incoming.snapshot and incoming.snapshot.content_revision or 0
+    local result = plugin.action("incoming", known)
+    if result ~= false then incoming.snapshot = result end
   end
   local data = incoming.snapshot
   if type(data) ~= "table" or type(data.rounds) ~= "table" or #data.rounds == 0 then
@@ -1113,9 +1211,13 @@ ui.window(incoming_window, function()
     incoming.revision, incoming.mini = data.revision, false
   end
 
-  local open = 0
-  for _, round in ipairs(data.rounds) do
-    if round.open then open = open + 1 end
+  if not data.ui_count then
+    local open = 0
+    for _, round in ipairs(data.rounds) do
+      if round.open then open = open + 1 end
+    end
+    data.ui_count = open == 0 and "No open rolls" or (open .. " open")
+    data.ui_mini = "Incoming (" .. open .. ")"
   end
   local io = ui.GetIO()
   local scale = math.max(0.65, io.uiScale or 1)
@@ -1140,7 +1242,7 @@ ui.window(incoming_window, function()
     local title_x, title_y = ui.GetCursorScreenPos()
     local _, line = ui.CalcTextSize("Dicewatch")
     local height = math.max(29 * scale, line + 8 * scale)
-    local button = incoming.mini and ("Incoming (" .. open .. ")") or "Mini"
+    local button = incoming.mini and data.ui_mini or "Mini"
     local button_width = ui.CalcTextSize(button) + 14 * scale
     local inline = available >= button_width + 104 * scale
     draw_title(title_x, title_y, available, height, line, scale)
@@ -1152,7 +1254,7 @@ ui.window(incoming_window, function()
     end
     if not incoming.mini then
       local heading = "Incoming rolls"
-      local count = open == 0 and "No open rolls" or (open .. " open")
+      local count = data.ui_count
       local left = ui.GetCursorPos()
       local count_width = ui.CalcTextSize(count)
       tint(muted, heading)
@@ -1176,21 +1278,37 @@ ui.window(incoming_window, function()
   ui.PopStyleColor(colors)
 end)
 
+local function read_state(plugin, now)
+  local changed_view = lean and (panel ~= snapshot_panel or pages.ranked ~= snapshot_ranked or pages.log ~= snapshot_log)
+  if not snapshot or now >= refresh_at or refresh_snapshot or changed_view then
+    local result
+    if lean and plugin.view_state then
+      local known = not changed_view and not refresh_snapshot and snapshot and snapshot.revision or 0
+      result = plugin.view_state(known, panel, pages.ranked, pages.log)
+    end
+    if result == nil and plugin.state then result = plugin.state() end
+    if result ~= false then snapshot = result end
+    snapshot_panel, snapshot_ranked, snapshot_log = panel, pages.ranked, pages.log
+    refresh_at, refresh_snapshot = now + 0.1, false
+  end
+  return snapshot
+end
+
+local function reset_panel()
+  panel, timer_edit, pending_start = "round", nil, nil
+end
+
 ui.window("Dicewatch", function()
-  local plugin = hs.Plugin("dicewatch")
-  if not plugin then
+  local now = ui.GetTime()
+  local plugin, mask = view_bridge(now)
+  if not plugin or (mask and mask & 1 == 0) then
     snapshot, refresh_at = nil, 0
+    reset_panel()
     return
   end
-  local now = ui.GetTime()
-  if not snapshot or now >= refresh_at then
-    snapshot = plugin.state()
-    refresh_at = now + 0.1
-  end
-  local state = snapshot
+  local state = read_state(plugin, now)
   if type(state) ~= "table" or not state.open then
-    panel = "round"
-    timer_edit, pending_start = nil, nil
+    reset_panel()
     return
   end
   local selected = state.selected or 0
@@ -1201,6 +1319,7 @@ ui.window("Dicewatch", function()
   if pending_start ~= nil and selected ~= pending_start then
     panel, pending_start = "round", nil
   end
+  if lean then state = read_state(plugin, now) or state end
 
   local io = ui.GetIO()
   local scale = math.max(0.65, io.uiScale or 1)
@@ -1220,6 +1339,7 @@ ui.window("Dicewatch", function()
   local shown = ui.Begin("Dicewatch", true, ui.WindowFlags.NoTitleBar | ui.WindowFlags.AlwaysAutoResize)
   if shown then
     title_bar(plugin, state, scale, compact)
+    if lean and panel ~= snapshot_panel then state = read_state(plugin, now) or state end
     if panel == "new" then
       rules_form(plugin, state, scale)
     elseif panel == "settings" then
