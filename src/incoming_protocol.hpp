@@ -26,8 +26,10 @@ struct IncomingOpening {
     int duration_seconds;
     std::uint64_t round_number = 0;
     DuplicatePolicy duplicates = DuplicatePolicy::First;
+    bool referenced = false;
 };
 
+[[nodiscard]] AnnouncementText referenced_opening_announcement(const Round& round);
 // A numbered announcement gives participants a readable reference for later messages.
 [[nodiscard]] AnnouncementText numbered_opening_announcement(const Round& round, std::uint64_t round_number);
 // Legacy DW1 announcements remain readable by the incoming-roll tracker.
@@ -47,6 +49,27 @@ struct RoundNotice {
 
 [[nodiscard]] std::optional<std::string> round_notice_text(const RoundNotice& notice);
 [[nodiscard]] std::optional<RoundNotice> parse_round_notice(std::string_view body);
+
+struct RollReference {
+    Range range;
+    std::string label;
+
+    bool operator==(const RollReference& other) const { return range == other.range && label == other.label; }
+};
+
+struct ReferencedNotice {
+    RoundNoticeKind kind;
+    RollReference reference;
+    int seconds = -1;
+    int leader_value = -1;
+    std::string player{};
+    bool tied = false;
+    int roll_value = -1;
+};
+
+[[nodiscard]] RollReference roll_reference(const RoundSpec& spec);
+[[nodiscard]] std::optional<std::string> referenced_notice_text(const ReferencedNotice& notice);
+[[nodiscard]] std::optional<ReferencedNotice> parse_referenced_notice(std::string_view body);
 
 struct IncomingUpdate {
     std::string token;

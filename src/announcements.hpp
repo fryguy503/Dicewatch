@@ -31,6 +31,7 @@ inline constexpr std::size_t max_announcement_bytes = 500;
 [[nodiscard]] std::optional<AnnouncementMode> parse_announcement_mode(std::string_view text);
 [[nodiscard]] std::optional<AnnouncementChannel> parse_announcement_channel(std::string_view text);
 
+[[nodiscard]] std::string announcement_label(std::string_view label);
 [[nodiscard]] AnnouncementText opening_announcement(const Round& round);
 // Empty when there is no saved recipient.
 [[nodiscard]] AnnouncementText award_announcement(const LedgerEntry& entry);

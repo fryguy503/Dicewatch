@@ -109,7 +109,7 @@ bool safe_chat_body(std::string_view text) {
 }
 
 AnnouncementText item_announcement(const char* prefix, const RoundSpec& spec, const std::string& suffix) {
-    return {prefix + safe_field(spec.label, max_label_bytes, "unnamed loot") + suffix,
+    return {prefix + announcement_label(spec.label) + suffix,
             spec.item ? prefix + spec.item->raw + suffix : std::string{}};
 }
 
@@ -168,6 +168,10 @@ std::optional<AnnouncementChannel> parse_announcement_channel(std::string_view t
     if (text == "guild") return AnnouncementChannel::Guild;
     if (text == "say") return AnnouncementChannel::Say;
     return std::nullopt;
+}
+
+std::string announcement_label(std::string_view label) {
+    return safe_field(label, max_label_bytes, "unnamed loot");
 }
 
 AnnouncementText opening_announcement(const Round& round) {

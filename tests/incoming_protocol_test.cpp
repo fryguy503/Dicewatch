@@ -173,6 +173,90 @@ void numbered_notices() {
     CHECK(!parse_round_notice(std::string(max_announcement_bytes + 1, 'a')));
 }
 
+void referenced_openings() {
+    const auto tag = std::string(1, item_link_delimiter) + "0000F4241" + std::string(60, '0') + "114ACFDB" +
+        "Primordial Substance" + item_link_delimiter;
+    const auto item = parse_item_link(tag);
+    CHECK(item);
+    Tracker tracker;
+    const auto started = tracker.start({{0, 1100}, item->label, item}, {DuplicatePolicy::First, WinnerOrder::High, 60}, Time{});
+    CHECK(started.id);
+    const auto& round = *tracker.find(started.id);
+    const auto text = referenced_opening_announcement(round);
+    CHECK(text.plain == "Loot roll open for Primordial Substance. Use /random 1100. Highest roll wins. "
+                          "Ends in 60 seconds. First roll per player counts.");
+    CHECK(chat_command(AnnouncementChannel::Group, text.with_item_link));
+    const auto opened = parse_incoming_opening(text.with_item_link);
+    CHECK(opened && opened->referenced && opened->token.empty() && opened->round_number == 0 && opened->spec.item);
+    CHECK(opened->spec.item->raw == tag && opened->duplicates == DuplicatePolicy::First && opened->duration_seconds == 60);
+    CHECK(roll_reference(opened->spec) == roll_reference(round.spec));
+
+    for (const auto policy : {DuplicatePolicy::First, DuplicatePolicy::Best, DuplicatePolicy::Last}) {
+        Round plain = round;
+        plain.spec = {{200, 1000}, "Shard (% of dusk)", std::nullopt};
+        plain.settings = {policy, WinnerOrder::Low, 0};
+        const auto notice = referenced_opening_announcement(plain);
+        const auto parsed = parse_incoming_opening(notice.plain);
+        CHECK(parsed && parsed->referenced && !parsed->spec.item && parsed->duplicates == policy && parsed->duration_seconds == 0);
+        CHECK(parsed->order == WinnerOrder::Low && roll_reference(parsed->spec) == roll_reference(plain.spec));
+    }
+
+    CHECK(!parse_incoming_opening(text.plain + " [DW1 37ec069a4e4fb772]"));
+    const auto old = parse_incoming_opening("Loot roll open for Crown. Use /random 500. Highest roll wins.");
+    CHECK(old && !old->referenced);
+}
+
+void referenced_notices() {
+    const RollReference reference{{200, 1100}, "Primordial Substance (Shimmering)"};
+    const std::string label = reference.label + " (/random 200 1100)";
+    const auto check = [](const ReferencedNotice& notice, const std::string& expected) {
+        const auto body = referenced_notice_text(notice);
+        CHECK(body && *body == expected && chat_command(AnnouncementChannel::Group, *body));
+        CHECK(body->find("Dicewatch round ") == std::string::npos && body->find("[DW1") == std::string::npos);
+        const auto decoded = parse_referenced_notice(*body);
+        CHECK(decoded && decoded->kind == notice.kind && decoded->reference == notice.reference &&
+              decoded->seconds == notice.seconds && decoded->leader_value == notice.leader_value &&
+              decoded->player == notice.player && decoded->tied == notice.tied && decoded->roll_value == notice.roll_value);
+    };
+    check({RoundNoticeKind::Timer, reference, 20}, "Loot roll for " + label + " now ends in 20 seconds.");
+    check({RoundNoticeKind::Timer, reference}, "Loot roll for " + label + " now has no time limit.");
+    check({RoundNoticeKind::Closed, reference}, "Loot roll closed for " + label + ". No eligible rolls.");
+    check({RoundNoticeKind::Closed, reference, -1, 938, "Wren"}, "Loot roll closed for " + label + ". Roll winner Wren (938).");
+    check({RoundNoticeKind::Closed, reference, -1, 734, {}, true}, "Loot roll closed for " + label + ". Roll tie at 734.");
+    check({RoundNoticeKind::Closed, reference, -1, 1100}, "Loot roll closed for " + label + ". Winning roll was 1100.");
+    check({RoundNoticeKind::Withdrawn, reference, -1, -1, "Wren"}, "Wren withdrew from the loot roll for " + label + '.');
+    check({RoundNoticeKind::PassRequest, reference, -1, -1, {}, false, 938}, "Please withdraw my roll of 938 for " + label + '.');
+    check({RoundNoticeKind::PassDenied, reference, -1, -1, {}, false, 938}, "Your roll of 938 for " + label + " could not be withdrawn.");
+    check({RoundNoticeKind::PassRequest, {{0, 1}, "Gem"}, -1, -1, {}, false, 0},
+          "Please withdraw my roll of 0 for Gem (/random 1).");
+
+    const auto safe = roll_reference({{0, 1100}, "  Gem (/random 43); ${Me.Name}  ", std::nullopt});
+    const auto text = referenced_notice_text({RoundNoticeKind::Timer, safe, 1});
+    CHECK(text && chat_command(AnnouncementChannel::Raid, *text));
+    CHECK(parse_referenced_notice(*text)->reference == safe);
+    CHECK(!(safe == RollReference{{200, 1100}, safe.label}));
+    CHECK(!referenced_notice_text({RoundNoticeKind::Timer, reference, 3601}));
+    CHECK(!referenced_notice_text({RoundNoticeKind::Closed, reference, -1, 1110, "Wren"}));
+    CHECK(!referenced_notice_text({RoundNoticeKind::PassRequest, reference}));
+    CHECK(!referenced_notice_text({RoundNoticeKind::PassDenied, reference, -1, -1, {}, false, 199}));
+    CHECK(!referenced_notice_text({RoundNoticeKind::Withdrawn, reference, -1, -1, "Wrong Name"}));
+    CHECK(!referenced_notice_text({RoundNoticeKind::Timer, {{0, 1100}, "${Me.Name}; /say"}, 20}));
+    for (const auto* invalid : {"Loot roll for Crown (/random 500) now ends in 01 seconds.",
+                                "Loot roll for Crown (/random 0 500) now ends in 1 second.",
+                                "Loot roll for Crown (/random 500 ) now ends in 1 second.",
+                                "Loot roll closed for Crown (/random 500. Roll tie at 50.",
+                                "Loot roll closed for Crown (/random 500). Roll tie at 501.",
+                                "Loot roll closed for Crown (/random 100 500). Roll winner Wren (99).",
+                                "Wrong name withdrew from the loot roll for Crown (/random 500).",
+                                "Wren withdrew from the loot roll for Crown (/random 500). Extra",
+                                "Please withdraw my roll of 099 for Crown (/random 500).",
+                                "Please withdraw my roll of 501 for Crown (/random 500).",
+                                "Your roll of 99 for Crown (/random 100 500) could not be withdrawn.",
+                                "Your roll of 100 for Crown (/random 100 500) could not be withdrawn.\t"}) {
+        CHECK(!parse_referenced_notice(invalid));
+    }
+}
+
 void updates() {
     const IncomingUpdate update{token, 31, 21, 847, "Wren", true};
     const auto body = incoming_update_text(update);
@@ -240,6 +324,8 @@ int main() {
         openings();
         numbered_openings();
         numbered_notices();
+        referenced_openings();
+        referenced_notices();
         updates();
         passes();
     } catch (const std::exception& error) {
