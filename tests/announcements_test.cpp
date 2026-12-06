@@ -62,24 +62,35 @@ void starting() {
 void awarding() {
     Tracker tracker;
     const auto start = Time{} + 10s;
-    const auto a = tracker.start({{0, 500}, "Halo of Dawn", std::nullopt}, {}, start);
+    const auto tag = std::string(1, item_link_delimiter) + "0000F4241" + std::string(60, '0') + "114ACFDB" +
+        "Halo of Dawn" + item_link_delimiter;
+    const auto item = parse_item_link(tag);
+    CHECK(item);
+    const auto a = tracker.start({{0, 500}, "Halo of Dawn", item}, {}, start);
     CHECK(a.id);
     CHECK(tracker.ingest("Trust", {0, 500}, 471, start + 1ms));
     CHECK(tracker.ingest("Bryn", {0, 500}, 412, start + 2ms));
-    CHECK(tracker.ingest("Bryn", {0, 500}, 498, start + 3ms));
-    CHECK(tracker.end(a.id, start + 4ms));
+    CHECK(tracker.ingest("BRYN", {0, 500}, 498, start + 3ms));
+    CHECK(tracker.ingest("Rhian", {0, 500}, 471, start + 4ms));
+    CHECK(tracker.ingest("Deryn", {0, 500}, 447, start + 5ms));
+    CHECK(tracker.withdraw(a.id, "Deryn", start + 6ms));
+    CHECK(tracker.end(a.id, start + 7ms));
 
-    LedgerEntry entry{{}, {}, 0, tracker.history().front(), "Mirael"};
-    CHECK(award_announcement(entry).plain == "Awarded Halo of Dawn to Mirael. Roll winner Trust (471).");
+    LedgerEntry entry{{}, {}, 0, tracker.history().front(), "bRyN"};
+    const auto awarded = award_announcement(entry);
+    CHECK(awarded.plain == "Awarded Halo of Dawn to bRyN. Rolled 412.");
+    CHECK(awarded.with_item_link == "Awarded " + tag + " to bRyN. Rolled 412.");
+    CHECK(chat_command(AnnouncementChannel::Group, awarded.with_item_link) == "/gsay " + awarded.with_item_link);
 
-    entry.round.rolls.push_back({"Rhian", 471, start + 3ms, RollStatus::Counted});
-    CHECK(award_announcement(entry).plain == "Awarded Halo of Dawn to Mirael. Roll tie at 471 between Trust, Rhian.");
-    entry.round.rolls.push_back({"Deryn", 471, start + 3ms, RollStatus::Counted});
-    entry.round.rolls.push_back({"Wren", 471, start + 3ms, RollStatus::Counted});
-    CHECK(award_announcement(entry).plain.find("between Trust, Rhian, Deryn and 1 more.") != std::string::npos);
+    entry.recipient = "Rhian";
+    CHECK(award_announcement(entry).plain == "Awarded Halo of Dawn to Rhian. Rolled 471.");
+    entry.recipient = "Deryn";
+    CHECK(award_announcement(entry).plain == "Awarded Halo of Dawn to Deryn.");
+    entry.recipient = "Mirael";
+    CHECK(award_announcement(entry).plain == "Awarded Halo of Dawn to Mirael.");
 
     entry.round.rolls.clear();
-    CHECK(award_announcement(entry).plain == "Awarded Halo of Dawn to Mirael. No eligible rolls.");
+    CHECK(award_announcement(entry).plain == "Awarded Halo of Dawn to Mirael.");
     entry.recipient.clear();
     CHECK(award_announcement(entry).plain.empty());
 }
@@ -119,20 +130,17 @@ void text_and_dispatch() {
     CHECK(chat_command(AnnouncementChannel::Raid, message));
 
     LedgerEntry award{{}, {}, 0, model, "Tr\xC3\xBAst\xE2\x80\xA8/other"};
-    award.round.rolls = {{"Rhian\xC2\x85%t", 251, {}, RollStatus::Counted}};
-    CHECK(chat_command(AnnouncementChannel::Guild, award_announcement(award).plain));
+    award.round.rolls = {{award.recipient, 251, {}, RollStatus::Counted}};
+    const auto sanitized = award_announcement(award).plain;
+    CHECK(sanitized.find("/other") == std::string::npos && sanitized.find("Rolled 251.") != std::string::npos);
+    CHECK(chat_command(AnnouncementChannel::Guild, sanitized));
 
     award.recipient = std::string(max_player_bytes, '%');
     award.round.spec.label = std::string(max_label_bytes, '/');
-    award.round.rolls = {};
-    for (const char ch : {'A', 'B', 'C', 'D'}) {
-        award.round.rolls.push_back({std::string(1, ch) + std::string(max_player_bytes - 1, '%'),
-                                    32000, {}, RollStatus::Counted});
-    }
+    award.round.rolls = {{award.recipient, 32000, {}, RollStatus::Counted}};
     const auto bounded = award_announcement(award).plain;
     CHECK(bounded.size() <= max_announcement_bytes);
-    CHECK(bounded.find("Roll tie at 32000") != std::string::npos);
-    CHECK(bounded.find("and 1 more.") != std::string::npos);
+    CHECK(bounded.find("Rolled 32000.") != std::string::npos);
     CHECK(chat_command(AnnouncementChannel::Guild, bounded));
 }
 

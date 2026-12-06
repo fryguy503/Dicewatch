@@ -1053,8 +1053,7 @@ void announcement_settings_and_delivery() {
     CHECK(fake.value("action", {std::string("award"), key, std::string("Wren")}).boolean("ok"));
     CHECK(fake.sent_commands.size() == 3);
     const auto& awarded = fake.sent_commands.back();
-    CHECK(awarded.find("/guildsay ") == 0 && awarded.find("to Wren") != std::string::npos &&
-          awarded.find("Trust (921)") != std::string::npos);
+    CHECK(awarded.find("/guildsay ") == 0 && awarded.find("to Wren. Rolled 803.") != std::string::npos);
     CHECK(fake.model().at("announcement").string("event") == "award");
     CHECK(fake.value("action", {std::string("award"), key, std::string("wren")}).boolean("ok"));
     CHECK(fake.value("action", {std::string("award"), key, std::string()}).boolean("ok"));
@@ -1079,6 +1078,63 @@ void announcement_settings_and_delivery() {
         CHECK(fake.sent_commands.size() == 3);
     }
     fake.shutdown();
+}
+
+void optional_winner_announcements() {
+    TestProfile profile;
+    {
+        std::ofstream legacy(profile.directory / "dicewatch-settings.txt", std::ios::binary);
+        legacy << "dicewatch2 first high 0 ranked 0 send group send group\n";
+    }
+    FakeHost fake(profile.directory);
+    fake.capabilities |= HAILSTONE_CAP_CHAT;
+    fake.in_group = true;
+    fake.initialize();
+    fake.command("/dicewatch");
+    CHECK(fake.model().at("announcements").boolean("announce_winner"));
+    const auto set_winner = [&](bool enabled) {
+        CHECK(fake.value("action", {std::string("announcements"), std::string("send"), std::string("group"),
+                                    std::string("send"), std::string("group"), enabled}).boolean("ok"));
+    };
+    set_winner(false);
+    fake.shutdown();
+    fake.initialize();
+    fake.command("/dicewatch");
+    const auto saved = fake.model().at("announcements");
+    CHECK(!saved.boolean("announce_winner") && saved.string("start_mode") == "send" &&
+          saved.string("start_channel") == "group" && saved.string("award_mode") == "send" &&
+          saved.string("award_channel") == "group");
+
+    fake.command("/itemroll", "500 " + stock_item_link());
+    CHECK(fake.sent_commands.size() == 1);
+    dispatch(reply(0, 500, 369, "Trust"));
+    dispatch(reply(0, 500, 218, "Wren"));
+    fake.action({std::string("end"), fake.model().integer("selected")});
+    OnPulse();
+    CHECK(fake.model().at("current").boolean("closed") && fake.sent_commands.size() == 1);
+    const auto key = fake.model().at("current").string("key");
+    CHECK(fake.value("action", {std::string("award"), key, std::string("Trust")}).boolean("ok"));
+    CHECK(fake.sent_commands.back() == "/gsay Awarded " + stock_item_link() + " to Trust. Rolled 369.");
+    CHECK(fake.value("action", {std::string("award"), key, std::string("Wren")}).boolean("ok"));
+    CHECK(fake.sent_commands.back() == "/gsay Awarded " + stock_item_link() + " to Wren. Rolled 218.");
+    CHECK(fake.value("action", {std::string("award"), key, std::string("Bankalt")}).boolean("ok"));
+    CHECK(fake.sent_commands.back() == "/gsay Awarded " + stock_item_link() + " to Bankalt.");
+    CHECK(fake.sent_commands.size() == 4);
+
+    fake.action({std::string("defaults"), std::string("first"), std::string("high"), std::int64_t(1)});
+    fake.command("/itemroll", "500 Timer example");
+    dispatch(reply(0, 500, 369, "Trust"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    set_winner(true);
+    OnPulse();
+    CHECK(fake.model().at("current").boolean("closed") && fake.sent_commands.size() == 5);
+
+    fake.command("/itemroll", "500 Winner enabled");
+    dispatch(reply(0, 500, 369, "Trust"));
+    fake.action({std::string("end"), fake.model().integer("selected")});
+    OnPulse();
+    CHECK(fake.sent_commands.size() == 7);
+    CHECK(fake.sent_commands.back() == "/gsay Loot roll closed for Winner enabled (/random 500). Roll winner Trust (369).");
 }
 
 void linked_announcement_delivery() {
@@ -1106,9 +1162,9 @@ void linked_announcement_delivery() {
     const auto key = fake.model().at("current").string("key");
     CHECK(fake.value("action", {std::string("award"), key, std::string("Wren")}).boolean("ok"));
     CHECK(fake.sent_commands.size() == 3);
-    CHECK(fake.sent_commands.back() == "/say Awarded " + tag + " to Wren. Roll winner Trust (369).");
+    CHECK(fake.sent_commands.back() == "/say Awarded " + tag + " to Wren. Rolled 218.");
     CHECK(fake.model().at("announcement").string("message") ==
-          "Awarded Greaves of the Vale to Wren. Roll winner Trust (369).");
+          "Awarded Greaves of the Vale to Wren. Rolled 218.");
 
     fake.command("/itemroll", "500 " + stock_item_link("Greaves; ${Target.Name}"));
     CHECK(fake.sent_commands.size() == 4);
@@ -1136,6 +1192,7 @@ int main() {
         preferences();
         loot_ledger_survives_relog();
         announcement_settings_and_delivery();
+        optional_winner_announcements();
         linked_announcement_delivery();
         incoming_participant_round();
         conditional_incoming_views();

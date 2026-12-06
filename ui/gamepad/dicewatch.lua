@@ -249,6 +249,7 @@ local function open_settings(state)
   announcement_draft = {
     start_mode = saved.start_mode or "off", start_channel = saved.start_channel or "raid",
     award_mode = saved.award_mode or "off", award_channel = saved.award_channel or "raid",
+    announce_winner = saved.announce_winner ~= false,
   }
   announcement_feedback = nil
 end
@@ -756,6 +757,7 @@ local function settings_panel(plugin, state, scale)
   end
   prefs.start_preview, prefs.award_preview = saved.start_preview, saved.award_preview
   announcement_group("When a round opens", "start", prefs, scale)
+  prefs.announce_winner = ui.Checkbox("Announce winner when roll closes", prefs.announce_winner)
   ui.Separator()
   announcement_group("When an award is saved", "award", prefs, scale)
   local sending = prefs.start_mode == "send" or prefs.award_mode == "send"
@@ -768,9 +770,11 @@ local function settings_panel(plugin, state, scale)
 
   ui.Separator()
   local changed = prefs.start_mode ~= saved.start_mode or prefs.start_channel ~= saved.start_channel or
-    prefs.award_mode ~= saved.award_mode or prefs.award_channel ~= saved.award_channel
+    prefs.award_mode ~= saved.award_mode or prefs.award_channel ~= saved.award_channel or
+    prefs.announce_winner ~= (saved.announce_winner ~= false)
   if action_button("Save announcements", changed, primary_colors) then
-    local result = act(plugin, "announcements", prefs.start_mode, prefs.start_channel, prefs.award_mode, prefs.award_channel)
+    local result = act(plugin, "announcements", prefs.start_mode, prefs.start_channel, prefs.award_mode, prefs.award_channel,
+      prefs.announce_winner)
     announcement_feedback = type(result) == "table" and result or { ok = false, message = "Could not save announcements." }
   end
   if announcement_feedback and type(announcement_feedback.message) == "string" and announcement_feedback.message ~= "" then

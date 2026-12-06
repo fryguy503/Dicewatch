@@ -31,7 +31,7 @@ Dicewatch opens one round per exact pair of bounds. A 0–1000 round and a 200�
 When you receive a Dicewatch opening announcement, **Incoming rolls** shows the item, organizer, range, and any timer. Several announced items can share the window. **Mini** collapses the panel and keeps its entries available. Select a linked item name to open Hailstone's Item Display, including any augments in the original link. Announcements with a plain item name show a plain label.
 
 - **Roll** sends the game's `/random` for those bounds once. The button locks when you click it, and Dicewatch displays your result when the server reply arrives.
-- Incoming rolls calculates standings from the server roll replies your client receives nearby. Your result is green when leading in those standings, red when behind, amber when tied, and gray after you pass. At close, the organizer's result replaces the nearby standings.
+- Incoming rolls calculates standings from the server roll replies your client receives nearby. Your result is green when leading in those standings, red when behind, amber when tied, and gray after you pass. When the organizer announces the final result, it replaces the nearby standings.
 - After rolling, select **Pass** while the round is open. The organizer's Dicewatch confirms the withdrawal and updates the standings. Your original number stays visible.
 
 For one-click **Roll** and **Pass** on current announcements, enable **Auto-send** for round openings and update both organizer and participant clients to Dicewatch 0.3.3. Current Dicewatch also recognizes announcements from older organizers. Players on older versions can enter the announced `/random` command manually. Use different bounds for simultaneous rolls, including rounds run by different organizers, because the server's roll replies identify the roller and bounds.
@@ -54,7 +54,9 @@ Open **Settings → Announcements** to choose what happens when a round opens an
 - **Copy** places the message on your clipboard when the event happens. Copied messages use the item name because Hailstone strips game link delimiters from pasted text. If system clipboard access is unavailable, Dicewatch shows selectable text in the window.
 - **Off** leaves the event quiet.
 
-Round announcements include the item or label, exact `/random` command, winning rule, and timer when set at opening. For auto-sent openings, Dicewatch identifies the round by its item or label and `/random` bounds when it announces timer changes and the final result. An award announcement follows a successful recipient change on a completed round in the current session. The award text names the recipient and the original roll winner or tie.
+Round announcements include the item or label, exact `/random` command, winning rule, and timer when set at opening. **Announce winner when roll closes** is on by default for auto-sent openings. Uncheck it to announce the winner yourself, with the opening, timer changes, and award still handled by their existing settings. When the close announcement is off, participants' Incoming rolls follow the announced timer. An early end or an untimed round can stay open on their screens until a newer announcement for those bounds or the notice expires.
+
+An award announcement follows a successful recipient change on a completed round in the current session. It shows the awarded player's counted roll when they have one.
 
 ## Permissions and data
 

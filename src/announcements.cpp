@@ -6,8 +6,6 @@
 namespace dicewatch {
 namespace {
 
-constexpr std::size_t max_tie_names = 3;
-
 struct Rune {
     char32_t value;
     std::size_t bytes;
@@ -113,27 +111,6 @@ AnnouncementText item_announcement(const char* prefix, const RoundSpec& spec, co
             spec.item ? prefix + spec.item->raw + suffix : std::string{}};
 }
 
-std::string award_result(const Round& round) {
-    const auto ranked = round.standings();
-    if (ranked.empty()) return "No eligible rolls.";
-
-    const auto other = std::find_if(ranked.begin(), ranked.end(), [](const Standing& row) { return row.rank != 1; });
-    const auto tied = static_cast<std::size_t>(other - ranked.begin());
-    const auto value = std::to_string(ranked.front().value);
-    if (tied == 1) {
-        return "Roll winner " + safe_field(ranked.front().player, max_player_bytes, "Unknown player") +
-            " (" + value + ").";
-    }
-
-    std::string result = "Roll tie at " + value + " between ";
-    for (std::size_t index = 0; index < std::min(tied, max_tie_names); ++index) {
-        if (index) result += ", ";
-        result += safe_field(ranked[index].player, max_player_bytes, "Unknown player");
-    }
-    if (tied > max_tie_names) result += " and " + std::to_string(tied - max_tie_names) + " more";
-    return result + '.';
-}
-
 } // namespace
 
 const char* announcement_mode_name(AnnouncementMode mode) {
@@ -191,7 +168,17 @@ AnnouncementText opening_announcement(const Round& round) {
 AnnouncementText award_announcement(const LedgerEntry& entry) {
     const auto recipient = safe_field(entry.recipient, max_player_bytes, "");
     if (recipient.empty()) return {};
-    return item_announcement("Awarded ", entry.round.spec, " to " + recipient + ". " + award_result(entry.round));
+
+    const auto fold = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+    const auto& rolls = entry.round.rolls;
+    const auto roll = std::find_if(rolls.begin(), rolls.end(), [&](const Roll& row) {
+        return row.status == RollStatus::Counted &&
+            std::equal(row.player.begin(), row.player.end(), entry.recipient.begin(), entry.recipient.end(),
+                       [&](char left, char right) { return fold(left) == fold(right); });
+    });
+    auto suffix = " to " + recipient + '.';
+    if (roll != rolls.end()) suffix += " Rolled " + std::to_string(roll->value) + '.';
+    return item_announcement("Awarded ", entry.round.spec, suffix);
 }
 
 std::optional<std::string> chat_command(AnnouncementChannel channel, std::string_view message) {

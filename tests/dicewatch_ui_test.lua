@@ -6,7 +6,7 @@ local function check(value, message)
   assert(value, message)
 end
 
-local function fixture(pack, modern_bridge)
+local function fixture(pack, modern_bridge, render)
   local windows = {}
   local state = { now = 0, mask = 0, revision = 10, incoming_revision = 20, ready = true,
     lookups = 0, flags = 0, old = 0, models = {}, incoming = {}, visible = {} }
@@ -23,12 +23,37 @@ local function fixture(pack, modern_bridge)
     PushStyleColors = function() return 0 end, PopStyleColor = noop, PushStyleVar = noop, PopStyleVar = noop,
     Begin = function(name) state.visible[name] = true; return false end, End = noop,
   }
+  if render then
+    state.announcements = { start_mode = "send", start_channel = "group", award_mode = "send", award_channel = "say" }
+    state.saves = {}
+    ui.Begin = function(name) return name == "Dicewatch" end
+    ui.GetContentRegionAvail = function() return 480 end
+    ui.GetCursorScreenPos = function() return 0, 0 end
+    ui.CalcTextSize = function(text) return #text * 8, 16 end
+    ui.BeginDisabled = function() state.disabled = true end
+    ui.EndDisabled = function() state.disabled = false end
+    ui.Button = function(label) return state.click == label and not state.disabled end
+    ui.Checkbox = function(label, value)
+      check(label == "Announce winner when roll closes", "Wrong winner announcement label")
+      state.checkbox_value = value
+      if state.toggle then return not value end
+      return value
+    end
+    setmetatable(ui, { __index = function() return noop end })
+  end
   local plugin = {
     state = function()
       state.old = state.old + 1
       return { open = state.mask & 1 ~= 0 }
     end,
-    action = function(action, known)
+    action = function(action, known, ...)
+      if render and action == "announcements" then
+        local values = table.pack(known, ...)
+        state.saves[#state.saves + 1] = values
+        state.announcements.announce_winner = values[5]
+        state.revision = state.revision + 1
+        return { ok = true, message = "Announcement settings saved." }
+      end
       check(action == "incoming", "Unexpected action in an idle callback")
       state.incoming[#state.incoming + 1] = known
       if modern_bridge and known == state.incoming_revision then return false end
@@ -43,9 +68,11 @@ local function fixture(pack, modern_bridge)
     end
     plugin.view_state = function(known, panel, ranked, log)
       state.models[#state.models + 1] = known
-      check(panel == "round" and ranked == 1 and log == 1, "Unexpected initial model request")
+      check((panel == "round" or render and panel == "settings") and ranked == 1 and log == 1,
+        "Unexpected model request")
       if known == state.revision then return false end
-      return { open = state.mask & 1 ~= 0, revision = state.revision, selected = 0 }
+      return { open = state.mask & 1 ~= 0, revision = state.revision, selected = 0,
+        announcements = state.announcements }
     end
   end
   local hs = { Plugin = function(name)
@@ -97,6 +124,26 @@ for _, pack in ipairs({"modern", "gamepad"}) do
   legacy.frame(1.25)
   check(both_visible(legacy) and legacy.old == 2 and #legacy.incoming == 2, "An older plug-in lost its state fallback")
   check(legacy.lookups == 2, "Legacy paths did not reuse the discovered plug-in")
+
+  local settings = fixture(pack, true, true)
+  settings.mask, settings.click = 1, "Settings"
+  settings.frame(1)
+  check(settings.checkbox_value == true, "Missing saved winner setting did not default to on")
+  settings.click = "Save announcements"
+  settings.frame(1.25)
+  check(#settings.saves == 0, "Unchanged winner setting enabled Save")
+  settings.toggle = true
+  settings.frame(1.5)
+  local saved = settings.saves[1]
+  check(saved and saved.n == 5 and saved[1] == "send" and saved[2] == "group" and
+    saved[3] == "send" and saved[4] == "say" and saved[5] == false,
+    "Turning off the winner announcement did not save false with the other settings intact")
+  settings.toggle, settings.click = false, "Settings"
+  settings.frame(1.75)
+  check(settings.checkbox_value == false, "Turning off the winner announcement was lost when reopening Settings")
+  settings.toggle, settings.click = true, "Save announcements"
+  settings.frame(2)
+  check(settings.saves[2] and settings.saves[2][5] == true, "Turning on the winner announcement did not save true")
 end
 
 print("Dicewatch UI PASS " .. checks .. " checks")

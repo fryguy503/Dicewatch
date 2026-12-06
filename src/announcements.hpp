@@ -16,6 +16,7 @@ struct AnnouncementSettings {
     AnnouncementMode award_mode = AnnouncementMode::Off;
     AnnouncementChannel start_channel = AnnouncementChannel::Raid;
     AnnouncementChannel award_channel = AnnouncementChannel::Raid;
+    bool announce_winner = true;
 };
 
 struct AnnouncementText {

@@ -96,6 +96,7 @@ struct HostedRound {
     AnnouncementChannel channel;
     bool timer_changed = false;
     bool awaiting_opening = false;
+    bool suppress_result = false;
 };
 
 struct PassResponse {
@@ -467,7 +468,8 @@ void flush_notices(Time now) {
 
     for (auto it = state.hosted.begin(); it != state.hosted.end();) {
         const auto* round = find_hosted_source(it->id);
-        if (!round || (it->awaiting_opening && !round->open())) {
+        if (!round || (!round->open() && (it->awaiting_opening || it->suppress_result ||
+                                         !state.preferences.announcements.announce_winner))) {
             it = state.hosted.erase(it);
             continue;
         }
@@ -819,17 +821,23 @@ Preferences load_preferences(const std::filesystem::path& profile) {
     std::string version, duplicate, order, view, extra;
     int duration, mini;
     if (!(line >> version >> duplicate >> order >> duration >> view >> mini) ||
-        (version != "dicewatch1" && version != "dicewatch2") || (mini != 0 && mini != 1)) return {};
+        (version != "dicewatch1" && version != "dicewatch2" && version != "dicewatch3") ||
+        (mini != 0 && mini != 1)) return {};
     const auto settings = read_defaults(duplicate, order, duration);
     const auto layout = read_view(view);
     if (!settings || !layout) return {};
     Preferences preferences{*settings, *layout, mini != 0, {}};
-    if (version == "dicewatch2") {
+    if (version != "dicewatch1") {
         std::string start_mode, start_channel, award_mode, award_channel;
         if (!(line >> start_mode >> start_channel >> award_mode >> award_channel)) return {};
         const auto announcements = read_announcements(start_mode, start_channel, award_mode, award_channel);
         if (!announcements) return {};
         preferences.announcements = *announcements;
+    }
+    if (version == "dicewatch3") {
+        int announce_winner;
+        if (!(line >> announce_winner) || (announce_winner != 0 && announce_winner != 1)) return {};
+        preferences.announcements.announce_winner = announce_winner != 0;
     }
     return (line >> extra) ? Preferences{} : preferences;
 }
@@ -848,11 +856,12 @@ bool save_preferences() {
         std::ofstream out(staging, std::ios::binary | std::ios::trunc);
         const auto& preferences = state.preferences;
         const auto& announcements = preferences.announcements;
-        out << "dicewatch2 " << duplicate_name(preferences.defaults.duplicates) << ' '
+        out << "dicewatch3 " << duplicate_name(preferences.defaults.duplicates) << ' '
             << order_name(preferences.defaults.order) << ' ' << preferences.defaults.duration_seconds << ' '
             << view_name(preferences.view) << ' ' << static_cast<int>(preferences.mini) << ' '
             << announcement_mode_name(announcements.start_mode) << ' ' << announcement_channel_name(announcements.start_channel) << ' '
-            << announcement_mode_name(announcements.award_mode) << ' ' << announcement_channel_name(announcements.award_channel) << '\n';
+            << announcement_mode_name(announcements.award_mode) << ' ' << announcement_channel_name(announcements.award_channel) << ' '
+            << static_cast<int>(announcements.announce_winner) << '\n';
         out.close();
         if (out) {
             std::filesystem::rename(staging, destination, ec);
@@ -906,6 +915,12 @@ void sync_ledger(Time now, bool flush = false) {
     if (!changed && (state.pending_ledger.empty() || (!flush && now < state.ledger_retry_at))) return;
 
     if (changed) {
+        if (!state.preferences.announcements.announce_winner) {
+            for (auto& hosted : state.hosted) {
+                const auto* round = find_hosted_source(hosted.id);
+                if (round && !round->open()) hosted.suppress_result = true;
+            }
+        }
         const auto wall = std::chrono::system_clock::now();
         for (auto it = state.tracker.history().rbegin(); it != state.tracker.history().rend(); ++it) {
             const auto key = ledger_key(it->id);
@@ -1214,6 +1229,7 @@ void emit_announcements(Output& output, bool can_chat, bool clipboard, const Ann
     output.string("start_channel", announcement_channel_name(settings.start_channel));
     output.string("award_mode", announcement_mode_name(settings.award_mode));
     output.string("award_channel", announcement_channel_name(settings.award_channel));
+    output.boolean("announce_winner", settings.announce_winner);
     output.boolean("chat_allowed", can_chat);
     if (previews) {
         output.boolean("clipboard_available", clipboard);
@@ -1690,9 +1706,15 @@ int panel_action(void*, const HailstoneArgs* args, HailstoneOut* out) noexcept {
             const auto start_channel = string_arg(args, 2, 8);
             const auto award_mode = string_arg(args, 3, 8);
             const auto award_channel = string_arg(args, 4, 8);
-            const auto settings = start_mode && start_channel && award_mode && award_channel
+            auto settings = start_mode && start_channel && award_mode && award_channel
                 ? read_announcements(*start_mode, *start_channel, *award_mode, *award_channel) : std::nullopt;
             if (!settings) return action_reply(out, false, "Choose valid announcement modes and channels.");
+            settings->announce_winner = boolean_arg(args, 5).value_or(state.preferences.announcements.announce_winner);
+            if (settings->announce_winner && !state.preferences.announcements.announce_winner) {
+                const auto now = Clock::now();
+                state.tracker.tick(now);
+                sync_ledger(now);
+            }
             state.preferences.announcements = *settings;
             return action_reply(out, true, save_preferences() ? "Announcement settings saved."
                 : "Announcement settings saved for this session.");
