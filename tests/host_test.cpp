@@ -537,30 +537,39 @@ void incoming_host_withdrawal() {
                                 std::string("off"), std::string("say")}).boolean("ok"));
     fake.command("/itemroll", "500 " + stock_item_link());
     const auto opening = parse_incoming_opening(std::string_view(fake.sent_commands.at(0)).substr(6));
-    CHECK(opening && !opening->token.empty() && opening->spec.item);
-    const auto request = incoming_pass_command("Trust", {opening->token, IncomingPassKind::Request});
+    CHECK(opening && opening->round_number != 0 && opening->token.empty() && opening->spec.item);
+    const auto round_number = opening->round_number;
+    const auto request = round_notice_text({RoundNoticeKind::PassRequest, round_number, -1, -1, {}, false});
     CHECK(request);
-    const auto body = std::string_view(*request).substr(std::string_view("/tell Trust ").size());
     dispatch(reply(0, 500, 469, "Wren"));
     dispatch(reply(0, 500, 218, "Vael"));
-    channel("Wren", "SomeoneElse", 7, body);
-    channel("Wren", "Trust", 14, body);
+    channel("Wren", "SomeoneElse", 7, *request);
+    channel("Wren", "Trust", 14, *request);
     CHECK(fake.model().at("current").at("ranked").items.size() == 2);
-    channel("wren", "TRUST", 7, body);
+    channel("wren", "TRUST", 7, *request);
     CHECK(fake.model().at("current").at("ranked").items.size() == 1);
     dispatch(reply(0, 500, 499, "Wren"));
     CHECK(fake.model().at("current").at("ranked").items.front().string("player") == "Vael");
     CHECK(fake.model().at("current").at("log").items.back().string("status") == "Passed");
     OnPulse();
     CHECK(fake.sent_commands.size() == 2 && fake.sent_commands.back().find("/rsay ") == 0);
-    const auto response = parse_incoming_pass_reply(std::string_view(fake.sent_commands.back()).substr(6));
-    CHECK(response && response->pass.kind == IncomingPassKind::Accepted && response->recipient == "wren");
+    const auto response = parse_round_notice(std::string_view(fake.sent_commands.back()).substr(6));
+    CHECK(response && response->kind == RoundNoticeKind::Withdrawn && response->round_number == round_number &&
+          response->player == "wren");
+
+    channel("NeverRolled", "Trust", 7, *request);
+    std::this_thread::sleep_for(std::chrono::milliseconds(690));
+    OnPulse();
+    CHECK(fake.sent_commands.size() == 3 && fake.sent_commands.back() ==
+          "/tell NeverRolled Your roll for Dicewatch round " + std::to_string(round_number) + " could not be withdrawn.");
     fake.action({std::string("end"), fake.model().integer("selected")});
     const auto key = fake.model().at("current").string("key");
     std::this_thread::sleep_for(std::chrono::milliseconds(690));
     OnPulse();
-    const auto final = parse_incoming_update(std::string_view(fake.sent_commands.back()).substr(6));
-    CHECK(final && final->seconds == 0 && final->leader_value == 218 && final->leader == "Vael");
+    CHECK(fake.sent_commands.size() == 4);
+    const auto final = parse_round_notice(std::string_view(fake.sent_commands.back()).substr(6));
+    CHECK(final && final->kind == RoundNoticeKind::Closed && final->round_number == round_number &&
+          final->leader_value == 218 && final->player == "Vael");
     fake.shutdown();
 
     fake.initialize();
@@ -569,6 +578,117 @@ void incoming_host_withdrawal() {
     CHECK(ledger.at("ranked").items.front().string("player") == "Vael");
     CHECK(ledger.at("log").items.back().string("status") == "Passed");
     fake.shutdown();
+}
+
+void group_roll_chat() {
+    using namespace dicewatch;
+    TestProfile profile;
+    FakeHost fake(profile.directory);
+    fake.capabilities |= HAILSTONE_CAP_CHAT;
+    fake.in_group = true;
+    fake.initialize();
+    fake.command("/dicewatch");
+    CHECK(fake.value("action", {std::string("announcements"), std::string("send"), std::string("group"),
+                                std::string("send"), std::string("group")}).boolean("ok"));
+    fake.action({std::string("defaults"), std::string("best"), std::string("high"), std::int64_t(60)});
+
+    const auto item = stock_item_link("Primordial Substance");
+    fake.command("/itemroll", "1100 " + item);
+    CHECK(fake.sent_commands.size() == 1);
+    const auto& opened = fake.sent_commands.front();
+    CHECK(opened.find("/gsay Loot roll open for " + item +
+                      ". Use /random 1100. Highest roll wins. Ends in 60 seconds. Dicewatch round ") == 0);
+    const auto parsed = parse_incoming_opening(std::string_view(opened).substr(6));
+    CHECK(parsed && parsed->round_number != 0 && parsed->token.empty() && parsed->duplicates == DuplicatePolicy::Best);
+    const auto round_number = parsed->round_number;
+
+    dispatch(reply(0, 1100, 558, "Trust"));
+    OnPulse();
+    CHECK(fake.sent_commands.size() == 1);
+    dispatch(reply(0, 1100, 734, "Wren"));
+    dispatch(reply(0, 1100, 301, "wren"));
+    dispatch(reply(0, 1100, 734, "Vael"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(690));
+    OnPulse();
+    CHECK(fake.sent_commands.size() == 1);
+    const auto before_close = fake.model();
+    const auto& ranked = before_close.at("current").at("ranked").items;
+    CHECK(ranked.size() == 3 && ranked.at(0).integer("value") == 734 && ranked.at(1).integer("rank") == 1);
+
+    const auto id = before_close.integer("selected");
+    fake.action({std::string("timer"), id, std::int64_t(1)});
+    OnPulse();
+    CHECK(fake.sent_commands.size() == 2);
+    CHECK(fake.sent_commands.back() == "/gsay Dicewatch round " + std::to_string(round_number) + " now ends in 1 second.");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    OnPulse();
+    CHECK(fake.model().at("current").boolean("closed") && fake.sent_commands.size() == 3);
+    CHECK(fake.sent_commands.back() == "/gsay Dicewatch round " + std::to_string(round_number) + " is closed. Roll tie at 734.");
+    OnPulse();
+    CHECK(fake.sent_commands.size() == 3);
+
+    const auto key = fake.model().at("current").string("key");
+    CHECK(fake.value("action", {std::string("award"), key, std::string("Wren")}).boolean("ok"));
+    CHECK(fake.sent_commands.size() == 4);
+    CHECK(fake.sent_commands.back().find("/gsay Awarded " + item + " to Wren.") == 0);
+    CHECK(std::none_of(fake.sent_commands.begin(), fake.sent_commands.end(), [](const std::string& line) {
+        return line.find("[DW1 ") != std::string::npos;
+    }));
+}
+
+void numbered_incoming_round() {
+    using namespace dicewatch;
+    TestProfile profile;
+    FakeHost fake(profile.directory);
+    fake.capabilities |= HAILSTONE_CAP_CHAT;
+    fake.in_group = true;
+    fake.initialize();
+
+    Tracker organizer;
+    const auto item = stock_item_link();
+    const auto opened = organizer.start(*parse_itemroll("1100 " + item).spec,
+                                        {DuplicatePolicy::Best, WinnerOrder::High, 60}, Clock::now());
+    constexpr std::uint64_t number = 42;
+    const auto notice = numbered_opening_announcement(*organizer.find(opened.id), number);
+    channel("Wren", {}, 2, notice.with_item_link);
+    const auto row = [&] { return fake.value("action", {std::string("incoming")}).at("rounds").items.front(); };
+    const auto id = row().integer("id");
+    CHECK(row().string("item_tag") == item.substr(1, item.size() - 2));
+    CHECK(row().string("standings_source") == "nearby" && row().boolean("can_roll"));
+    CHECK(fake.value("action", {std::string("incoming_roll"), id}).boolean("ok"));
+    CHECK(fake.sent_commands.size() == 1 && fake.sent_commands.back() == "/random 1100");
+    dispatch(reply(0, 1100, 558, "Trust"));
+    CHECK(row().string("standing") == "leading" && row().integer("value") == 558 && row().boolean("can_pass"));
+    dispatch(reply(0, 1100, 468, "Vael"));
+    dispatch(reply(0, 1100, 558, "Vael"));
+    CHECK(row().string("standing") == "tied" && row().integer("highest") == 558);
+    dispatch(reply(0, 1100, 734, "Fenwick"));
+    CHECK(row().string("standing") == "behind" && row().integer("highest") == 734);
+
+    fake.capabilities &= ~HAILSTONE_CAP_CHAT;
+    CHECK(!row().boolean("can_pass"));
+    fake.capabilities |= HAILSTONE_CAP_CHAT;
+    CHECK(fake.value("action", {std::string("incoming_pass"), id}).boolean("ok"));
+    CHECK(fake.sent_commands.size() == 2 &&
+          fake.sent_commands.back() == "/tell Wren Please withdraw my roll for Dicewatch round 42.");
+    CHECK(row().string("state") == "passing");
+
+    channel("Other", {}, 2, "Trust withdrew from Dicewatch round 42.");
+    channel("Wren", {}, 15, "Trust withdrew from Dicewatch round 42.");
+    CHECK(row().string("state") == "passing");
+    channel("Wren", {}, 2, "Fenwick withdrew from Dicewatch round 42.");
+    CHECK(row().string("highest_player") == "Tie" && row().integer("highest") == 558);
+    channel("Wren", {}, 2, "Trust withdrew from Dicewatch round 42.");
+    CHECK(row().string("state") == "passed" && row().integer("value") == 558);
+    CHECK(row().string("highest_player") == "Vael");
+
+    channel("Other", {}, 2, "Dicewatch round 42 is closed. Roll winner Raider (812).");
+    CHECK(row().boolean("open") && row().string("standings_source") == "nearby");
+    channel("Wren", {}, 2, "Dicewatch round 42 is closed. Roll winner Raider (812).");
+    CHECK(!row().boolean("open") && row().string("standings_source") == "organizer" &&
+          row().integer("highest") == 812 && row().string("highest_player") == "Raider");
+    OnPulse();
+    CHECK(fake.sent_commands.size() == 2);
 }
 
 void commands_roll_packets_and_ui() {
@@ -844,19 +964,20 @@ void announcement_settings_and_delivery() {
     dispatch(reply(200, 1000, 921, "Trust"));
     dispatch(reply(200, 1000, 803, "Wren"));
     fake.action({std::string("end"), fake.model().integer("selected")});
-    CHECK(fake.sent_commands.size() == 1);
+    OnPulse();
+    CHECK(fake.sent_commands.size() == 2 && fake.sent_commands.back().find("/rsay Dicewatch round ") == 0);
     const auto key = fake.model().at("current").string("key");
     CHECK(!fake.value("action", {std::string("award"), key, std::string("invalid\nname")}).boolean("ok"));
-    CHECK(fake.sent_commands.size() == 1);
-    CHECK(fake.value("action", {std::string("award"), key, std::string("Wren")}).boolean("ok"));
     CHECK(fake.sent_commands.size() == 2);
+    CHECK(fake.value("action", {std::string("award"), key, std::string("Wren")}).boolean("ok"));
+    CHECK(fake.sent_commands.size() == 3);
     const auto& awarded = fake.sent_commands.back();
     CHECK(awarded.find("/guildsay ") == 0 && awarded.find("to Wren") != std::string::npos &&
           awarded.find("Trust (921)") != std::string::npos);
     CHECK(fake.model().at("announcement").string("event") == "award");
     CHECK(fake.value("action", {std::string("award"), key, std::string("wren")}).boolean("ok"));
     CHECK(fake.value("action", {std::string("award"), key, std::string()}).boolean("ok"));
-    CHECK(fake.sent_commands.size() == 2);
+    CHECK(fake.sent_commands.size() == 3);
 
     fake.shutdown();
     fake.initialize();
@@ -866,7 +987,7 @@ void announcement_settings_and_delivery() {
     CHECK(available.string("start_mode") == "send" && available.string("start_channel") == "raid");
     CHECK(available.string("award_mode") == "send" && available.string("award_channel") == "guild");
     CHECK(fake.value("action", {std::string("award"), key, std::string("Trust")}).boolean("ok"));
-    CHECK(fake.sent_commands.size() == 2); // Editing a previous session stays local.
+    CHECK(fake.sent_commands.size() == 3); // Editing a previous session stays local.
     if (!available.boolean("clipboard_available")) {
         CHECK(fake.value("action", {std::string("announcements"), std::string("copy"), std::string("raid"),
                                     std::string("off"), std::string("guild")}).boolean("ok"));
@@ -874,7 +995,7 @@ void announcement_settings_and_delivery() {
         notice = fake.model().at("announcement");
         CHECK(notice.string("kind") == "blocked" && notice.string("message").find("/random 2500") != std::string::npos);
         CHECK(!fake.value("action", {std::string("announcement_copy"), notice.integer("revision")}).boolean("ok"));
-        CHECK(fake.sent_commands.size() == 2);
+        CHECK(fake.sent_commands.size() == 3);
     }
     fake.shutdown();
 }
@@ -891,29 +1012,31 @@ void linked_announcement_delivery() {
     const auto tag = stock_item_link();
     fake.command("/itemroll", "500 " + tag);
     CHECK(fake.sent_commands.size() == 1);
-    CHECK(fake.sent_commands.front().find("/say Loot roll open for " + tag + ". Use /random 500. Highest roll wins. [DW1 ") == 0);
+    CHECK(fake.sent_commands.front().find("/say Loot roll open for " + tag + ". Use /random 500. Highest roll wins. Dicewatch round ") == 0);
     CHECK(fake.model().at("announcement").string("message") ==
           "Loot roll open for Greaves of the Vale. Use /random 500. Highest roll wins.");
 
     dispatch(reply(0, 500, 369, "Trust"));
     dispatch(reply(0, 500, 218, "Wren"));
     fake.action({std::string("end"), fake.model().integer("selected")});
+    OnPulse();
+    CHECK(fake.sent_commands.size() == 2 && fake.sent_commands.back().find("/say Dicewatch round ") == 0);
     const auto key = fake.model().at("current").string("key");
     CHECK(fake.value("action", {std::string("award"), key, std::string("Wren")}).boolean("ok"));
-    CHECK(fake.sent_commands.size() == 2);
+    CHECK(fake.sent_commands.size() == 3);
     CHECK(fake.sent_commands.back() == "/say Awarded " + tag + " to Wren. Roll winner Trust (369).");
     CHECK(fake.model().at("announcement").string("message") ==
           "Awarded Greaves of the Vale to Wren. Roll winner Trust (369).");
 
     fake.command("/itemroll", "500 " + stock_item_link("Greaves; ${Target.Name}"));
-    CHECK(fake.sent_commands.size() == 3);
-    CHECK(fake.sent_commands.back().find("/say Loot roll open for Greaves, $ {Target.Name}. Use /random 500. Highest roll wins. [DW1 ") == 0);
+    CHECK(fake.sent_commands.size() == 4);
+    CHECK(fake.sent_commands.back().find("/say Loot roll open for Greaves, $ {Target.Name}. Use /random 500. Highest roll wins. Dicewatch round ") == 0);
     CHECK(fake.model().at("announcement").string("kind") == "sent");
 
     CHECK(fake.value("action", {std::string("announcements"), std::string("copy"), std::string("say"),
                                 std::string("off"), std::string("say")}).boolean("ok"));
     fake.command("/itemroll", "1000 " + tag);
-    CHECK(fake.sent_commands.size() == 3);
+    CHECK(fake.sent_commands.size() == 4);
     CHECK(fake.model().at("announcement").string("message") ==
           "Loot roll open for Greaves of the Vale. Use /random 1000. Highest roll wins.");
     fake.shutdown();
@@ -934,6 +1057,8 @@ int main() {
         incoming_participant_round();
         conditional_incoming_views();
         incoming_host_withdrawal();
+        group_roll_chat();
+        numbered_incoming_round();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return EXIT_FAILURE;

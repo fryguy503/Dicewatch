@@ -93,7 +93,7 @@ jobs:
           test -n "$version"
           python3 sdk-source/tools/make_addon.py \
             --name dicewatch --kind plugin --version "$version" --min-client 0.7.2-beta \
-            --author Fryguy --description 'Run loot rounds or join announced rounds with one-click rolling and live standings.' \
+            --author Fryguy --description 'Run loot rounds or join announced rounds with one-click rolling and nearby standings.' \
             --caps read,commands,ui,packets,chat \
             --required-tlos none --suggested-tlos none \
             --platform windows-x64=platforms/dicewatch-stage-windows-x64 \

@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -97,6 +98,81 @@ void openings() {
     }
 }
 
+void numbered_openings() {
+    const auto tag = std::string(1, item_link_delimiter) + "0000F4241" + std::string(60, '0') + "114ACFDB" +
+        "Primordial Substance" + item_link_delimiter;
+    const auto item = parse_item_link(tag);
+    CHECK(item);
+    Tracker tracker;
+    const auto started = tracker.start({{0, 1100}, item->label, item}, {DuplicatePolicy::Last, WinnerOrder::High, 60}, Time{});
+    CHECK(started.id);
+    const auto& round = *tracker.find(started.id);
+    const auto opening = numbered_opening_announcement(round, 42);
+    CHECK(opening.plain == "Loot roll open for Primordial Substance. Use /random 1100. Highest roll wins. "
+                            "Ends in 60 seconds. Dicewatch round 42. Last roll per player counts.");
+    CHECK(chat_command(AnnouncementChannel::Group, opening.with_item_link));
+    const auto decoded = parse_incoming_opening(opening.with_item_link);
+    CHECK(decoded && decoded->token.empty() && decoded->round_number == 42 && decoded->duplicates == DuplicatePolicy::Last);
+    CHECK(decoded->duration_seconds == 60 && decoded->spec.item && decoded->spec.item->raw == tag);
+    CHECK(decoded->spec.range == Range{0, 1100} && decoded->order == WinnerOrder::High);
+    CHECK(numbered_opening_announcement(round, 0).plain.empty());
+
+    const std::string plain = "Loot roll open for Crown. Use /random 200 500. Lowest roll wins. Dicewatch round ";
+    const auto first = parse_incoming_opening(plain + "1. First roll per player counts.");
+    CHECK(first && first->round_number == 1 && first->duplicates == DuplicatePolicy::First &&
+          first->duration_seconds == 0 && first->order == WinnerOrder::Low && first->spec.range == Range{200, 500});
+    const auto best = parse_incoming_opening(plain + "18446744073709551615. Best roll per player counts.");
+    CHECK(best && best->round_number == std::numeric_limits<std::uint64_t>::max() && best->duplicates == DuplicatePolicy::Best);
+
+    for (const auto* suffix : {"0. First roll per player counts.", "01. First roll per player counts.",
+                               "18446744073709551616. First roll per player counts.", "-1. First roll per player counts.",
+                               "1. Each roll counts.", "1. First roll per player counts. ", "1.  Best roll per player counts.",
+                               "1. First roll per player counts. [DW1 37ec069a4e4fb772]"}) {
+        CHECK(!parse_incoming_opening(plain + suffix));
+    }
+}
+
+void numbered_notices() {
+    const auto check = [](const RoundNotice& notice, std::string_view expected) {
+        const auto body = round_notice_text(notice);
+        CHECK(body && *body == expected && chat_command(AnnouncementChannel::Raid, *body));
+        const auto decoded = parse_round_notice(*body);
+        CHECK(decoded && decoded->kind == notice.kind && decoded->round_number == notice.round_number &&
+              decoded->seconds == notice.seconds && decoded->leader_value == notice.leader_value &&
+              decoded->player == notice.player && decoded->tied == notice.tied);
+    };
+    check({RoundNoticeKind::Timer, 42, 1}, "Dicewatch round 42 now ends in 1 second.");
+    check({RoundNoticeKind::Timer, 42, 3600}, "Dicewatch round 42 now ends in 3600 seconds.");
+    check({RoundNoticeKind::Timer, 42}, "Dicewatch round 42 now has no time limit.");
+    check({RoundNoticeKind::Closed, 42}, "Dicewatch round 42 is closed. No eligible rolls.");
+    check({RoundNoticeKind::Closed, 42, -1, 734, "Wren"}, "Dicewatch round 42 is closed. Roll winner Wren (734).");
+    check({RoundNoticeKind::Closed, 42, -1, 0, {}, true}, "Dicewatch round 42 is closed. Roll tie at 0.");
+    check({RoundNoticeKind::Closed, 42, -1, 32000}, "Dicewatch round 42 is closed. Winning roll was 32000.");
+    check({RoundNoticeKind::Withdrawn, 42, -1, -1, "Wren"}, "Wren withdrew from Dicewatch round 42.");
+    check({RoundNoticeKind::Withdrawn, 42, -1, -1, "Dicewatch"}, "Dicewatch withdrew from Dicewatch round 42.");
+    check({RoundNoticeKind::PassRequest, 42}, "Please withdraw my roll for Dicewatch round 42.");
+    check({RoundNoticeKind::PassDenied, 42}, "Your roll for Dicewatch round 42 could not be withdrawn.");
+
+    CHECK(!round_notice_text({RoundNoticeKind::Timer, 0, 60}));
+    CHECK(!round_notice_text({RoundNoticeKind::Timer, 42, 0}));
+    CHECK(!round_notice_text({RoundNoticeKind::Timer, 42, 3601}));
+    CHECK(!round_notice_text({RoundNoticeKind::Closed, 42, -1, 32001}));
+    CHECK(!round_notice_text({RoundNoticeKind::Closed, 42, -1, 10, "N;ame"}));
+    CHECK(!round_notice_text({RoundNoticeKind::Withdrawn, 42, -1, -1, "N\name"}));
+    for (const auto* invalid : {"Dicewatch round 042 now ends in 5 seconds.", "Dicewatch round 42 now ends in 05 seconds.",
+                                "Dicewatch round 42 now ends in 1 seconds.", "Dicewatch round 42 now ends in  5 seconds.",
+                                "Dicewatch round 18446744073709551616 now has no time limit.",
+                                "Dicewatch round 42 is closed. Roll winner Wren (32001).",
+                                "Dicewatch round 42 is closed. Roll winner Wren Extra (734).",
+                                "Dicewatch round 42 is closed. Roll tie at -0.",
+                                "Dicewatch round 42 is closed. No eligible rolls.\r", "Wrong name withdrew from Dicewatch round 42.",
+                                "Wren withdrew from Dicewatch round 42. extra", "Please withdraw my roll for Dicewatch round 0.",
+                                "Your roll for Dicewatch round 42 could not be withdrawn." "\t"}) {
+        CHECK(!parse_round_notice(invalid));
+    }
+    CHECK(!parse_round_notice(std::string(max_announcement_bytes + 1, 'a')));
+}
+
 void updates() {
     const IncomingUpdate update{token, 31, 21, 847, "Wren", true};
     const auto body = incoming_update_text(update);
@@ -162,6 +238,8 @@ int main() {
     try {
         packets();
         openings();
+        numbered_openings();
+        numbered_notices();
         updates();
         passes();
     } catch (const std::exception& error) {

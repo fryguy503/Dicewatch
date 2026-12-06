@@ -31,10 +31,10 @@ Dicewatch opens one round per exact pair of bounds. A 0–1000 round and a 200�
 When you receive a Dicewatch opening announcement, **Incoming rolls** shows the item, organizer, range, and any timer. Several announced items can share the window. **Mini** collapses the panel and keeps its entries available. Select a linked item name to open Hailstone's Item Display, including any augments in the original link. Announcements with a plain item name show a plain label.
 
 - **Roll** sends the game's `/random` for those bounds once. The button locks when you click it, and Dicewatch displays your result when the server reply arrives.
-- Incoming rolls shows the current eligible leader from the organizer's standings. Your result is green when leading, red when behind, amber when tied, and gray after you pass.
+- Incoming rolls calculates standings from the server roll replies your client receives nearby. Your result is green when leading in those standings, red when behind, amber when tied, and gray after you pass. At close, the organizer's result replaces the nearby standings.
 - After rolling, select **Pass** while the round is open. The organizer's Dicewatch confirms the withdrawal and updates the standings. Your original number stays visible.
 
-For shared standings and **Pass**, both the organizer and participant need Dicewatch 0.3 or later. The organizer must enable **Auto-send** for round openings. Older Dicewatch notices can still show a local **Roll** button. Use different bounds for simultaneous rounds, including rounds run by different organizers, because the server's roll replies identify the roller and bounds.
+For the numbered announcements and **Pass**, enable **Auto-send** for round openings and update to Dicewatch 0.3.2 on both organizer and participant clients. Current Dicewatch can also join notices from older organizers. Participants using an older add-on can enter the announced `/random` command manually for numbered rounds. Use different bounds for simultaneous rolls, including rounds run by different organizers, because the server's roll replies identify the roller and bounds.
 
 ## Loot Ledger
 
@@ -54,13 +54,13 @@ Open **Settings → Announcements** to choose what happens when a round opens an
 - **Copy** places the message on your clipboard when the event happens. Copied messages use the item name because Hailstone strips game link delimiters from pasted text. If system clipboard access is unavailable, Dicewatch shows selectable text in the window.
 - **Off** leaves the event quiet.
 
-Round announcements include the item or label, exact `/random` command, winning rule, and timer when set at opening. An award announcement follows a successful recipient change on a completed round in the current session. The award text names the recipient and the original roll winner or tie.
+Round announcements include the item or label, exact `/random` command, winning rule, and timer when set at opening. For auto-sent openings, Dicewatch also gives the round a number and announces timer changes and the final roll result on that channel. An award announcement follows a successful recipient change on a completed round in the current session. The award text names the recipient and the original roll winner or tie.
 
 ## Permissions and data
 
 Dicewatch needs `read` to identify the active character, `commands` to register `/dicewatch`, `/dice`, and `/itemroll` and use Hailstone's roll and item link actions, and `ui` for the panels. The `packets` capability lets it observe validated RoF2 zone roll replies and Dicewatch messages carried in chat. The add-on leaves those packets intact. The organizer's tracker counts server roll replies. Dicewatch stores finished round data and award names locally in the character's Dicewatch configuration directory. The Discord summary is plain text that you can copy and share.
 
-The `chat` capability is used for Auto-send, standings updates, and sending or confirming passes. Pass requests travel by tell to the organizer, who confirms them on the announcement channel. If the selected destination is unavailable or chat permission is restricted, the announcement remains available to copy from Dicewatch.
+The `chat` capability is used for Auto-send and for pass requests and replies. Pass requests and denials travel by tell. The organizer confirms successful withdrawals on the announcement channel so other participants can update their nearby standings. If the selected destination is unavailable or chat permission is restricted, the announcement remains available to copy from Dicewatch.
 
 The add-on limits the number of tracked ranges, stored rolls, and history entries. The panel reports when a round's log reaches its limit. Item-link labels and notes are treated as data.
 

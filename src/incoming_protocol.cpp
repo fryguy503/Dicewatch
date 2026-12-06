@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <iterator>
 #include <system_error>
 #include <utility>
 
@@ -16,6 +17,29 @@ constexpr std::string_view opening_prefix = "Loot roll open for ";
 constexpr std::string_view command_separator = ". Use /random ";
 constexpr std::string_view control_prefix = "Dicewatch [DW1 ";
 constexpr std::string_view opening_marker = " [DW1 ";
+constexpr std::string_view numbered_round_prefix = "Dicewatch round ";
+constexpr std::string_view timer_prefix = " now ends in ";
+constexpr std::string_view no_timer = " now has no time limit.";
+constexpr std::string_view close_prefix = " is closed. ";
+constexpr std::string_view no_eligible_rolls = "No eligible rolls.";
+constexpr std::string_view winner_prefix = "Roll winner ";
+constexpr std::string_view tie_prefix = "Roll tie at ";
+constexpr std::string_view winning_value_prefix = "Winning roll was ";
+constexpr std::string_view withdrawn_prefix = " withdrew from Dicewatch round ";
+constexpr std::string_view pass_request_prefix = "Please withdraw my roll for Dicewatch round ";
+constexpr std::string_view pass_denial_prefix = "Your roll for Dicewatch round ";
+constexpr std::string_view pass_denial_suffix = " could not be withdrawn.";
+
+struct DuplicateRule {
+    DuplicatePolicy policy;
+    std::string_view text;
+};
+
+constexpr DuplicateRule duplicate_rules[] = {
+    {DuplicatePolicy::First, ". First roll per player counts."},
+    {DuplicatePolicy::Best, ". Best roll per player counts."},
+    {DuplicatePolicy::Last, ". Last roll per player counts."},
+};
 
 bool ascii_letter(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
@@ -58,6 +82,52 @@ bool parse_number(std::string_view text, Integer& number) {
     if (text.empty()) return false;
     const auto result = std::from_chars(text.data(), text.data() + text.size(), number);
     return result.ec == std::errc{} && result.ptr == text.data() + text.size();
+}
+
+std::optional<std::uint64_t> read_round_number(std::string_view& text) {
+    if (text.empty() || text.front() == '0') return std::nullopt;
+    const auto digits = text.substr(0, text.find_first_not_of("0123456789"));
+    std::uint64_t number = 0;
+    if (!parse_number(digits, number)) return std::nullopt;
+    text.remove_prefix(digits.size());
+    return number;
+}
+
+std::optional<int> read_duration(std::string_view& text) {
+    const auto number = read_word(text);
+    int duration = 0;
+    if (number.empty() || number.front() == '0' || !parse_number(number, duration) ||
+        duration <= 0 || duration > max_duration_seconds ||
+        !remove_prefix(text, duration == 1 ? "second." : "seconds.")) return std::nullopt;
+    return duration;
+}
+
+std::optional<int> read_result_value(std::string_view text, std::string_view suffix) {
+    if (text.size() <= suffix.size() || text.substr(text.size() - suffix.size()) != suffix) return std::nullopt;
+    text.remove_suffix(suffix.size());
+    int value = -1;
+    if (!ascii_digit(text.front()) || (text.size() > 1 && text.front() == '0') ||
+        !parse_number(text, value) || value < 0 || value > max_roll_value) return std::nullopt;
+    return value;
+}
+
+bool read_close_result(std::string_view body, RoundNotice& notice) {
+    if (body == no_eligible_rolls) return true;
+    if (remove_prefix(body, winner_prefix)) {
+        const auto player = read_word(body);
+        if (!valid_chat_player(player) || !remove_prefix(body, "(")) return false;
+        const auto value = read_result_value(body, ").");
+        if (!value) return false;
+        notice.player = player;
+        notice.leader_value = *value;
+        return true;
+    }
+    notice.tied = remove_prefix(body, tie_prefix);
+    if (!notice.tied && !remove_prefix(body, winning_value_prefix)) return false;
+    const auto value = read_result_value(body, ".");
+    if (!value) return false;
+    notice.leader_value = *value;
+    return true;
 }
 
 // Control lines share the marker, followed by exactly one space and then the applicable payload.
@@ -118,6 +188,18 @@ std::optional<AnnouncementChannel> notice_channel(std::uint32_t channel) {
     }
 }
 
+AnnouncementText numbered_opening_announcement(const Round& round, std::uint64_t round_number) {
+    if (round_number == 0) return {};
+    const auto rule = std::find_if(std::begin(duplicate_rules), std::end(duplicate_rules),
+        [&](const DuplicateRule& entry) { return entry.policy == round.settings.duplicates; });
+    if (rule == std::end(duplicate_rules)) return {};
+    auto text = opening_announcement(round);
+    const auto suffix = ' ' + std::string(numbered_round_prefix) + std::to_string(round_number) + std::string(rule->text);
+    if (!text.plain.empty()) text.plain += suffix;
+    if (!text.with_item_link.empty()) text.with_item_link += suffix;
+    return text;
+}
+
 AnnouncementText incoming_opening_announcement(const Round& round, std::string_view token) {
     if (!valid_token(token)) return {};
     auto text = opening_announcement(round);
@@ -163,13 +245,96 @@ std::optional<IncomingOpening> parse_incoming_opening(std::string_view body) {
     else if (remove_prefix(rules, "Lowest roll wins.")) order = WinnerOrder::Low;
     else return std::nullopt;
 
-    int duration = 0;
-    if (!rules.empty()) {
-        if (!remove_prefix(rules, " Ends in ") || !parse_number(read_word(rules), duration) ||
-            duration <= 0 || duration > max_duration_seconds ||
-            rules != (duration == 1 ? "second." : "seconds.")) return std::nullopt;
+    IncomingOpening opening{std::string(token), std::move(*spec.spec), order, 0};
+    if (remove_prefix(rules, " Ends in ")) {
+        const auto duration = read_duration(rules);
+        if (!duration) return std::nullopt;
+        opening.duration_seconds = *duration;
     }
-    return IncomingOpening{std::string(token), std::move(*spec.spec), order, duration};
+
+    if (rules.empty()) return opening;
+    if (!token.empty() || !remove_prefix(rules, " ") || !remove_prefix(rules, numbered_round_prefix)) {
+        return std::nullopt;
+    }
+    const auto round_number = read_round_number(rules);
+    if (!round_number) return std::nullopt;
+    const auto rule = std::find_if(std::begin(duplicate_rules), std::end(duplicate_rules),
+        [&](const DuplicateRule& entry) { return entry.text == rules; });
+    if (rule == std::end(duplicate_rules)) return std::nullopt;
+    opening.round_number = *round_number;
+    opening.duplicates = rule->policy;
+    return opening;
+}
+
+std::optional<std::string> round_notice_text(const RoundNotice& notice) {
+    if (notice.round_number == 0) return std::nullopt;
+    const auto number = std::to_string(notice.round_number);
+    const auto reference = std::string(numbered_round_prefix) + number;
+    switch (notice.kind) {
+    case RoundNoticeKind::Timer:
+        if (notice.seconds == -1) return reference + std::string(no_timer);
+        if (notice.seconds <= 0 || notice.seconds > max_duration_seconds) return std::nullopt;
+        return reference + std::string(timer_prefix) + std::to_string(notice.seconds) +
+            (notice.seconds == 1 ? " second." : " seconds.");
+    case RoundNoticeKind::Closed: {
+        const auto prefix = reference + std::string(close_prefix);
+        if (notice.leader_value == -1 && notice.player.empty() && !notice.tied) return prefix + std::string(no_eligible_rolls);
+        if (notice.leader_value < 0 || notice.leader_value > max_roll_value) return std::nullopt;
+        const auto value = std::to_string(notice.leader_value);
+        if (notice.tied) {
+            if (!notice.player.empty()) return std::nullopt;
+            return prefix + std::string(tie_prefix) + value + '.';
+        }
+        if (notice.player.empty()) return prefix + std::string(winning_value_prefix) + value + '.';
+        if (!valid_chat_player(notice.player)) return std::nullopt;
+        return prefix + std::string(winner_prefix) + notice.player + " (" + value + ").";
+    }
+    case RoundNoticeKind::Withdrawn:
+        if (!valid_chat_player(notice.player)) return std::nullopt;
+        return notice.player + std::string(withdrawn_prefix) + number + '.';
+    case RoundNoticeKind::PassRequest:
+        return std::string(pass_request_prefix) + number + '.';
+    case RoundNoticeKind::PassDenied:
+        return std::string(pass_denial_prefix) + number + std::string(pass_denial_suffix);
+    }
+    return std::nullopt;
+}
+
+std::optional<RoundNotice> parse_round_notice(std::string_view body) {
+    if (body.size() > max_announcement_bytes) return std::nullopt;
+    if (remove_prefix(body, numbered_round_prefix)) {
+        const auto number = read_round_number(body);
+        if (!number) return std::nullopt;
+        if (body == no_timer) return RoundNotice{RoundNoticeKind::Timer, *number};
+        if (remove_prefix(body, timer_prefix)) {
+            const auto duration = read_duration(body);
+            if (!duration || !body.empty()) return std::nullopt;
+            return RoundNotice{RoundNoticeKind::Timer, *number, *duration};
+        }
+        if (remove_prefix(body, close_prefix)) {
+            RoundNotice notice{RoundNoticeKind::Closed, *number};
+            if (read_close_result(body, notice)) return notice;
+        }
+        return std::nullopt;
+    }
+    if (remove_prefix(body, pass_request_prefix)) {
+        const auto number = read_round_number(body);
+        if (number && body == ".") return RoundNotice{RoundNoticeKind::PassRequest, *number};
+        return std::nullopt;
+    }
+    if (remove_prefix(body, pass_denial_prefix)) {
+        const auto number = read_round_number(body);
+        if (number && body == pass_denial_suffix) return RoundNotice{RoundNoticeKind::PassDenied, *number};
+        return std::nullopt;
+    }
+    const auto withdrawn = body.find(withdrawn_prefix);
+    if (withdrawn == std::string_view::npos) return std::nullopt;
+    const auto player = body.substr(0, withdrawn);
+    if (!valid_chat_player(player)) return std::nullopt;
+    body.remove_prefix(withdrawn + withdrawn_prefix.size());
+    const auto number = read_round_number(body);
+    if (!number || body != ".") return std::nullopt;
+    return RoundNotice{RoundNoticeKind::Withdrawn, *number, -1, -1, std::string(player)};
 }
 
 std::optional<std::string> incoming_update_text(const IncomingUpdate& update) {

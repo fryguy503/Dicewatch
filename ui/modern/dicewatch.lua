@@ -1116,9 +1116,15 @@ local function incoming_round(plugin, round, scale)
       or round.time_left >= 0 and time_text(round.time_left) .. " left" or "Open"
     round.ui_timer = "●  " .. timer
     round.ui_host = round.host .. " · " .. round.channel
+    if round.round_number and round.round_number ~= "" then round.ui_host = round.ui_host .. " · Round " .. round.round_number end
     round.ui_result = round.value >= 0 and ("Rolled " .. round.value) or nil
     round.ui_rule_text = range_text(round) .. (round.order == "low" and " · Low wins" or " · High wins")
     local rank = round.order == "low" and "Lowest roll" or "Highest roll"
+    if round.standings_source == "nearby" then
+      rank = round.order == "low" and "Lowest nearby roll" or "Highest nearby roll"
+    elseif not round.open and round.standings_source == "organizer" then
+      rank = "Roll result"
+    end
     local detail = rank .. " —"
     if round.highest >= 0 then
       detail = rank .. " " .. round.highest

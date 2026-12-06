@@ -24,12 +24,29 @@ struct IncomingOpening {
     RoundSpec spec;
     WinnerOrder order;
     int duration_seconds;
+    std::uint64_t round_number = 0;
+    DuplicatePolicy duplicates = DuplicatePolicy::First;
 };
 
-// Use one chat line so observers receive the exact same item link and token.
+// A numbered announcement gives participants a readable reference for later messages.
+[[nodiscard]] AnnouncementText numbered_opening_announcement(const Round& round, std::uint64_t round_number);
+// Legacy DW1 announcements remain readable by the incoming-roll tracker.
 [[nodiscard]] AnnouncementText incoming_opening_announcement(const Round& round, std::string_view token);
-// A successful parse with an empty token is an opening notice from older Dicewatch.
 [[nodiscard]] std::optional<IncomingOpening> parse_incoming_opening(std::string_view body);
+
+enum class RoundNoticeKind { Timer, Closed, Withdrawn, PassRequest, PassDenied };
+
+struct RoundNotice {
+    RoundNoticeKind kind;
+    std::uint64_t round_number;
+    int seconds = -1;       // Timer only. -1 removes the time limit.
+    int leader_value = -1;  // Closed only. -1 means no eligible rolls.
+    std::string player{};   // Optional winner, or required for Withdrawn.
+    bool tied = false;      // Closed only.
+};
+
+[[nodiscard]] std::optional<std::string> round_notice_text(const RoundNotice& notice);
+[[nodiscard]] std::optional<RoundNotice> parse_round_notice(std::string_view body);
 
 struct IncomingUpdate {
     std::string token;
