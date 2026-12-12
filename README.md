@@ -30,11 +30,12 @@ Dicewatch opens one round per exact pair of bounds. A 0–1000 round and a 200�
 
 When you receive a Dicewatch opening announcement, **Incoming rolls** shows the item, organizer, range, and any timer. Several announced items can share the window. **Mini** collapses the panel and keeps its entries available. Select a linked item name to open Hailstone's Item Display, including any augments in the original link. Announcements with a plain item name show a plain label.
 
+- Select **×** beside **Mini** to hide Incoming rolls until the next roll is announced. Closing the window leaves your rolls and the organizer's timers unchanged.
 - **Roll** sends the game's `/random` for those bounds once. The button locks when you click it, and Dicewatch displays your result when the server reply arrives.
 - Incoming rolls calculates standings from the server roll replies your client receives nearby. Your result is green when leading in those standings, red when behind, amber when tied, and gray after you pass. When the organizer announces the final result, it replaces the nearby standings.
 - After rolling, select **Pass** while the round is open. The organizer's Dicewatch confirms the withdrawal and updates the standings. Your original number stays visible.
 
-For one-click **Roll** and **Pass** on current announcements, enable **Auto-send** for round openings and update both organizer and participant clients to Dicewatch 0.3.3. Current Dicewatch also recognizes announcements from older organizers. Players on older versions can enter the announced `/random` command manually. Use different bounds for simultaneous rolls, including rounds run by different organizers, because the server's roll replies identify the roller and bounds.
+For one-click **Roll** and **Pass** on current announcements, enable **Auto-send** for round openings and use Dicewatch 0.3.3 or later on both organizer and participant clients. Current Dicewatch also recognizes announcements from older organizers. Players on older versions can enter the announced `/random` command manually. Use different bounds for simultaneous rolls, including rounds run by different organizers, because the server's roll replies identify the roller and bounds.
 
 ## Loot Ledger
 

@@ -1203,7 +1203,7 @@ ui.window(incoming_window, function()
   local plugin, mask = view_bridge(now)
   if not plugin or not plugin.action or (mask and mask & 2 == 0) then
     incoming.snapshot, incoming.revision, incoming.feedback = nil, nil, nil
-    incoming.refresh_at, incoming.mini = 0, false
+    incoming.refresh_at, incoming.mini, incoming.dismissed = 0, false, false
     return
   end
   if now >= incoming.refresh_at then
@@ -1214,12 +1214,14 @@ ui.window(incoming_window, function()
   end
   local data = incoming.snapshot
   if type(data) ~= "table" or type(data.rounds) ~= "table" or #data.rounds == 0 then
-    incoming.mini, incoming.feedback = false, nil
+    incoming.mini, incoming.feedback, incoming.dismissed = false, nil, false
     return
   end
+  -- Only a new opening changes revision. Timer and standing updates should stay dismissed.
   if incoming.revision ~= data.revision then
-    incoming.revision, incoming.mini = data.revision, false
+    incoming.revision, incoming.mini, incoming.dismissed = data.revision, false, false
   end
+  if incoming.dismissed then return end
 
   if not data.ui_count then
     local open = 0
@@ -1250,18 +1252,23 @@ ui.window(incoming_window, function()
   if ui.Begin(incoming_window, nil, flags) then
     local available = ui.GetContentRegionAvail()
     local title_x, title_y = ui.GetCursorScreenPos()
-    local _, line = ui.CalcTextSize("Dicewatch")
+    local name_width, line = ui.CalcTextSize("Dicewatch")
     local height = math.max(29 * scale, line + 8 * scale)
     local button = incoming.mini and data.ui_mini or "Mini"
     local button_width = ui.CalcTextSize(button) + 14 * scale
-    local inline = available >= button_width + 104 * scale
+    local gap, close_width = 6 * scale, 25 * scale
+    local controls = button_width + gap + close_width
+    local inline = available >= name_width + 26 * scale + gap + controls
     draw_title(title_x, title_y, available, height, line, scale)
-    ui.Dummy(inline and available - button_width - 6 * scale or available, height)
-    if inline then ui.SameLine(0, 6 * scale) end
+    ui.Dummy(inline and available - controls - gap or available, height)
+    if inline then ui.SameLine(0, gap) end
     if ui.Button(button, math.min(button_width, available), height) then incoming.mini = not incoming.mini end
     if ui.IsItemHovered() then
       ui.SetTooltip(incoming.mini and "Expand incoming rolls" or "Minimize incoming rolls")
     end
+    if available >= controls then ui.SameLine(0, gap) end
+    if styled_button("×##close", close_width, height, flat_colors) then incoming.dismissed = true end
+    if ui.IsItemHovered() then ui.SetTooltip("Close until the next loot roll") end
     if not incoming.mini then
       local heading = "Incoming rolls"
       local count = data.ui_count
