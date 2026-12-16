@@ -1,7 +1,8 @@
 cmake_minimum_required(VERSION 3.22)
-project(dicewatch VERSION 0.3.5 LANGUAGES CXX)
+project(dicewatch VERSION 0.3.6 LANGUAGES CXX)
 
 include(CTest)
+set(HAILSTONE_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/hailstone" CACHE PATH "Hailstone public SDK directory")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -37,7 +38,7 @@ set_target_properties(dicewatch PROPERTIES
   PREFIX ""
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON)
-target_include_directories(dicewatch SYSTEM PRIVATE vendor/hailstone)
+target_include_directories(dicewatch SYSTEM PRIVATE "${HAILSTONE_SDK_DIR}")
 target_link_libraries(dicewatch PRIVATE dicewatch_ledger ${CMAKE_DL_LIBS})
 dicewatch_compile_options(dicewatch)
 if(MSVC)
@@ -49,7 +50,7 @@ endif()
 install(TARGETS dicewatch LIBRARY DESTINATION dicewatch RUNTIME DESTINATION dicewatch)
 install(DIRECTORY ui DESTINATION dicewatch)
 install(FILES LICENSE DESTINATION dicewatch RENAME LICENSE.txt)
-install(FILES vendor/hailstone/LICENSE DESTINATION dicewatch RENAME LICENSE-Hailstone-SDK.txt)
+install(FILES "${HAILSTONE_SDK_DIR}/LICENSE" DESTINATION dicewatch RENAME LICENSE-Hailstone-SDK.txt)
 
 if(BUILD_TESTING)
   find_package(Threads REQUIRED)
@@ -80,7 +81,7 @@ if(BUILD_TESTING)
   add_test(NAME dicewatch.incoming_protocol COMMAND dicewatch_incoming_protocol_test)
 
   add_executable(dicewatch_host_test tests/host_test.cpp)
-  target_include_directories(dicewatch_host_test SYSTEM PRIVATE vendor/hailstone)
+  target_include_directories(dicewatch_host_test SYSTEM PRIVATE "${HAILSTONE_SDK_DIR}")
   target_link_libraries(dicewatch_host_test PRIVATE dicewatch dicewatch_ledger Threads::Threads)
   dicewatch_compile_options(dicewatch_host_test)
   add_test(NAME dicewatch.host COMMAND dicewatch_host_test)

@@ -27,6 +27,8 @@ local function fixture(pack, modern_bridge, render)
     state.announcements = { start_mode = "send", start_channel = "group", award_mode = "send", award_channel = "say" }
     state.saves = {}
     ui.GetContentRegionAvail = function() return 480 end
+    ui.ButtonFlags = { EnableNav = 4 }
+    ui.InvisibleButton = function(label) return label == state.click end
     ui.GetCursorScreenPos = function() return 0, 0 end
     ui.GetCursorPos = ui.GetCursorScreenPos
     ui.CalcTextSize = function(text) return #text * 8, 16 end
@@ -78,7 +80,9 @@ local function fixture(pack, modern_bridge, render)
         announcements = state.announcements }
     end
   end
-  local hs = { Plugin = function(name)
+  local hs = { UI = { chat = { Link = function(slot, message, data)
+    state.link = { slot, message, data }
+  end } }, Plugin = function(name)
     check(name == "dicewatch", "Unexpected plug-in name")
     state.lookups = state.lookups + 1
     return state.ready and plugin or nil
@@ -154,6 +158,12 @@ for _, pack in ipairs({"modern", "gamepad"}) do
   popup.opening, popup.incoming_revision = 3, 23
   popup.frame(2)
   check(popup.buttons.Mini and popup.buttons.Roll, "A new roll did not reopen the expanded window")
+
+  popup.notice.item_tag = "test-item-tag"
+  popup.click = "##item"
+  popup.frame(2.01)
+  check(popup.link and popup.link[1] == 1 and popup.link[2] == 27 and popup.link[3] == popup.notice.item_tag,
+    "An incoming item did not open through hs.UI.chat.Link")
 
   local settings = fixture(pack, true, true)
   settings.mask, settings.click = 1, "Settings"

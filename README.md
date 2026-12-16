@@ -76,4 +76,4 @@ ctest --test-dir build -C Release --output-on-failure
 cmake --install build --config Release --prefix build/stage
 ```
 
-The build uses the vendored Hailstone SDK headers. Install layout and package checks run in GitHub Actions. See the MIT licenses in this repository and each package for terms.
+Release builds use the vendored ABI 3 headers. Dicewatch draws both panels through Hailstone's Lua interface (`hs.Plugin` and `hs.UI.chat.Link`), so the same binaries work on ABI 4 clients. To build and run the host tests against a newer SDK, add `-DHAILSTONE_SDK_DIR=/path/to/hailstone/sdk` to the configure command. Install layout and package checks run in GitHub Actions. See the MIT licenses in this repository and each package for terms.
