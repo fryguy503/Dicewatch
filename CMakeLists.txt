@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(dicewatch VERSION 0.3.6 LANGUAGES CXX)
+project(dicewatch VERSION 0.3.7 LANGUAGES CXX)
 
 include(CTest)
 set(HAILSTONE_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/hailstone" CACHE PATH "Hailstone public SDK directory")
