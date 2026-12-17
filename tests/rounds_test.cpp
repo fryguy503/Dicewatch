@@ -168,6 +168,43 @@ void timers() {
     CHECK(tracker.history().front().id == b && tracker.history().front().ended_at == now + 11s);
 }
 
+void late_rolls() {
+    Tracker tracker;
+    const Range range{100, 500};
+    const auto id = tracker.start(spec(range), {DuplicatePolicy::Last, WinnerOrder::High, 2}, now).id;
+    CHECK(tracker.ingest("Wren", range, 320, now, true));
+    CHECK(tracker.ingest("Trust", range, 320, now + 1999ms, true));
+    const auto ranking = tracker.find(id)->ranking_revision;
+    const auto end = now + 2s;
+    CHECK(tracker.ingest("wren", range, 500, end, true));
+    const auto* round = tracker.find(id);
+    CHECK(round->ended_at == end && round->end_reason == EndReason::Timed);
+    CHECK(round->rolls.front().status == RollStatus::Counted && round->rolls.back().status == RollStatus::Late);
+    const auto revision = tracker.revision();
+    const auto history = tracker.history_revision();
+    CHECK(!tracker.ingest("Other", {0, 500}, 419, end + 1s, true));
+    CHECK(!tracker.ingest("Other", range, 99, end + 1s, true));
+    CHECK(!tracker.ingest("Other", range, 419, end + 1s));
+    CHECK(!tracker.ingest("Other", range, 419, end - 1ms, true));
+    CHECK(tracker.ingest("Other", range, 419, end + 29999ms, true));
+    CHECK(!tracker.ingest("Another", range, 480, end + 30s, true));
+    CHECK(tracker.revision() == revision + 1 && tracker.history_revision() == history + 1);
+    CHECK(round->ranking_revision == ranking && round->rolls.size() == 4);
+    const auto leaders = round->standings();
+    CHECK(leaders.size() == 2 && leaders[0].rank == 1 && leaders[1].rank == 1 && leaders[0].value == 320);
+    CHECK(tracker.history().size() == 1 && tracker.history().front().rolls.size() == 4);
+    CHECK(tracker.history().front().rolls.back().status == RollStatus::Late);
+
+    const auto manual = tracker.start(spec(range), {}, end + 31s).id;
+    CHECK(tracker.end(manual, end + 32s));
+    CHECK(tracker.ingest("Wren", range, 500, end + 33s, true));
+    CHECK(tracker.find(manual)->standings().empty() && tracker.find(manual)->rolls.size() == 1);
+    const auto fresh = tracker.start(spec(range), {}, end + 34s).id;
+    CHECK(tracker.ingest("Wren", range, 450, end + 35s, true));
+    CHECK(tracker.find(fresh)->rolls.front().status == RollStatus::Counted);
+    CHECK(tracker.history().front().id == manual && tracker.history().front().rolls.size() == 1);
+}
+
 void bounds() {
     Tracker tracker;
     for (std::size_t n = 1; n <= max_round_slots; ++n) {
@@ -186,7 +223,12 @@ void bounds() {
     CHECK(tracker.find(next.id)->dropped_rolls == 1);
     CHECK(tracker.find(next.id)->rolls.size() == max_rolls_per_round);
     CHECK(tracker.end(next.id, now + 1s));
+    CHECK(!tracker.ingest("Another", {0, 100}, 80, now + 1s, true));
+    CHECK(tracker.find(next.id)->dropped_rolls == 2 && tracker.history().front().dropped_rolls == 2);
+    CHECK(tracker.history().front().rolls.size() == max_rolls_per_round);
 
+    const auto older = tracker.rounds()[1].id;
+    CHECK(tracker.end(older, now + 1s));
     for (std::size_t n = 0; n < max_history_rounds + 2; ++n) {
         const auto at = now + std::chrono::seconds(n + 2);
         next = tracker.start(spec({0, 100}), {}, at);
@@ -194,6 +236,9 @@ void bounds() {
     }
     CHECK(tracker.history().size() == max_history_rounds);
     CHECK(tracker.history().front().id == next.id);
+    CHECK(tracker.ingest("Wren", {0, 2}, 1, now + 29s, true));
+    CHECK(tracker.find(older)->rolls.back().status == RollStatus::Late);
+    CHECK(tracker.history().front().rolls.empty());
 }
 
 } // namespace
@@ -205,6 +250,7 @@ int main() {
         concurrent_rounds();
         duplicates_and_ties();
         timers();
+        late_rolls();
         bounds();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

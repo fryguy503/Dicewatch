@@ -151,6 +151,13 @@ std::string announcement_label(std::string_view label) {
     return safe_field(label, max_label_bytes, "unnamed loot");
 }
 
+bool countdown_due(int last_announced, int remaining) {
+    // A short opening or a timer edit already announces its own duration.
+    // If chat was busy across both thresholds, send only the current time.
+    return remaining > 0 && ((last_announced > 20 && remaining <= 20) ||
+                             (last_announced > 10 && remaining <= 10));
+}
+
 AnnouncementText opening_announcement(const Round& round) {
     const auto& range = round.spec.range;
     if (!range.valid()) return {};

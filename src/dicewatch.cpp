@@ -74,6 +74,7 @@ struct IncomingRound {
     int value = -1;
     Time waiting_until;
     bool host_closed = false;
+    bool result_withheld = false;
     bool pass_requested = false;
     int requested_value = -1;
     std::string feedback;
@@ -94,9 +95,11 @@ struct HostedRound {
     RoundId id;
     RollReference reference;
     AnnouncementChannel channel;
+    int last_announced;
     bool timer_changed = false;
     bool awaiting_opening = false;
     bool suppress_result = false;
+    bool suppress_close = false;
 };
 
 struct PassResponse {
@@ -110,6 +113,7 @@ struct Preferences {
     View view = View::Ranked;
     bool mini = false;
     AnnouncementSettings announcements;
+    bool record_late = false;
 };
 
 struct AnnouncementNotice {
@@ -377,7 +381,8 @@ void announce(AnnouncementEvent event, AnnouncementText message, const Round* op
                     queued = std::any_of(state.hosted.begin(), state.hosted.end(), [&](const HostedRound& earlier) {
                         return earlier.channel == channel && earlier.reference == reference;
                     });
-                    state.hosted.push_back({opened->id, std::move(reference), channel, false, queued});
+                    state.hosted.push_back({opened->id, std::move(reference), channel,
+                                            opened->settings.duration_seconds, false, queued});
                 }
             }
             if (!command) command = chat_command(channel, message.with_item_link);
@@ -466,11 +471,19 @@ void flush_notices(Time now) {
         return;
     }
 
+    const auto& settings = state.preferences.announcements;
     for (auto it = state.hosted.begin(); it != state.hosted.end();) {
         const auto* round = find_hosted_source(it->id);
-        if (!round || (!round->open() && (it->awaiting_opening || it->suppress_result ||
-                                         !state.preferences.announcements.announce_winner))) {
+        const bool winner = settings.announce_winner && !it->suppress_result;
+        const bool countdown = settings.announce_countdown && !it->suppress_close;
+        if (!round || (!round->open() && (it->awaiting_opening || (!winner && !countdown)))) {
             it = state.hosted.erase(it);
+            continue;
+        }
+        const int remaining = round->remaining_seconds(now).value_or(-1);
+        const bool reminder = round->open() && !it->awaiting_opening && !it->timer_changed;
+        if (reminder && (!countdown || !countdown_due(it->last_announced, remaining))) {
+            ++it;
             continue;
         }
         if (chat_unavailable(it->channel)) {
@@ -482,18 +495,18 @@ void flush_notices(Time now) {
             Round opening;
             opening.spec = round->spec;
             opening.settings = round->settings;
-            opening.settings.duration_seconds = round->remaining_seconds(now).value_or(0);
+            opening.settings.duration_seconds = std::max(remaining, 0);
             opening.deadline = round->deadline;
             command = opening_command(opening, it->channel);
             it->awaiting_opening = false;
+        } else if (reminder) {
+            if (const auto text = countdown_text(it->reference, remaining)) command = chat_command(it->channel, *text);
         } else {
-            if (round->open() && !it->timer_changed) {
-                ++it;
-                continue;
-            }
             ReferencedNotice notice{RoundNoticeKind::Timer, it->reference, -1, -1, {}, false, -1};
             if (round->open()) {
-                notice.seconds = round->remaining_seconds(now).value_or(-1);
+                notice.seconds = remaining;
+            } else if (!winner) {
+                notice.kind = RoundNoticeKind::ClosedOnly;
             } else {
                 const auto leader = ranked_leader(round->standings());
                 notice.kind = RoundNoticeKind::Closed;
@@ -503,6 +516,7 @@ void flush_notices(Time now) {
             }
             if (const auto text = referenced_notice_text(notice)) command = chat_command(it->channel, *text);
         }
+        it->last_announced = remaining;
         it->timer_changed = false;
         if (round->open()) ++it;
         else it = state.hosted.erase(it);
@@ -598,7 +612,7 @@ void receive_pass_request(const ReferencedNotice& request, std::string_view send
     if (hosted == state.hosted.rend()) return;
 
     const auto matches_roll = [&](const Roll& roll) {
-        return roll.value == request.roll_value && same_character(roll.player, sender);
+        return roll.status != RollStatus::Late && roll.value == request.roll_value && same_character(roll.player, sender);
     };
     const auto cutoff = std::chrono::duration_cast<std::chrono::seconds>(
         (std::chrono::system_clock::now() - notice_lifetime - keep_closed).time_since_epoch()).count();
@@ -664,10 +678,12 @@ void apply_round_notice(IncomingRound& round, const Notice& notice, Time now) {
         round.stale_at = now + notice_lifetime;
         round.closed_at.reset();
         break;
+    case RoundNoticeKind::ClosedOnly:
     case RoundNoticeKind::Closed:
         if (round.host_closed || (notice.leader_value != -1 &&
             (notice.leader_value < round.notice.spec.range.low || notice.leader_value > round.notice.spec.range.high))) return;
-        round.leader = {notice.leader_value, notice.player, notice.tied};
+        round.result_withheld = notice.kind == RoundNoticeKind::ClosedOnly;
+        if (!round.result_withheld) round.leader = {notice.leader_value, notice.player, notice.tied};
         round.host_closed = true;
         round.closed_at = now;
         break;
@@ -821,7 +837,7 @@ Preferences load_preferences(const std::filesystem::path& profile) {
     std::string version, duplicate, order, view, extra;
     int duration, mini;
     if (!(line >> version >> duplicate >> order >> duration >> view >> mini) ||
-        (version != "dicewatch1" && version != "dicewatch2" && version != "dicewatch3") ||
+        (version != "dicewatch1" && version != "dicewatch2" && version != "dicewatch3" && version != "dicewatch4") ||
         (mini != 0 && mini != 1)) return {};
     const auto settings = read_defaults(duplicate, order, duration);
     const auto layout = read_view(view);
@@ -834,11 +850,12 @@ Preferences load_preferences(const std::filesystem::path& profile) {
         if (!announcements) return {};
         preferences.announcements = *announcements;
     }
-    if (version == "dicewatch3") {
+    if (version == "dicewatch3" || version == "dicewatch4") {
         int announce_winner;
         if (!(line >> announce_winner) || (announce_winner != 0 && announce_winner != 1)) return {};
         preferences.announcements.announce_winner = announce_winner != 0;
     }
+    if (version == "dicewatch4" && !(line >> preferences.announcements.announce_countdown >> preferences.record_late)) return {};
     return (line >> extra) ? Preferences{} : preferences;
 }
 
@@ -856,12 +873,13 @@ bool save_preferences() {
         std::ofstream out(staging, std::ios::binary | std::ios::trunc);
         const auto& preferences = state.preferences;
         const auto& announcements = preferences.announcements;
-        out << "dicewatch3 " << duplicate_name(preferences.defaults.duplicates) << ' '
+        out << "dicewatch4 " << duplicate_name(preferences.defaults.duplicates) << ' '
             << order_name(preferences.defaults.order) << ' ' << preferences.defaults.duration_seconds << ' '
             << view_name(preferences.view) << ' ' << static_cast<int>(preferences.mini) << ' '
             << announcement_mode_name(announcements.start_mode) << ' ' << announcement_channel_name(announcements.start_channel) << ' '
             << announcement_mode_name(announcements.award_mode) << ' ' << announcement_channel_name(announcements.award_channel) << ' '
-            << static_cast<int>(announcements.announce_winner) << '\n';
+            << static_cast<int>(announcements.announce_winner) << ' '
+            << static_cast<int>(announcements.announce_countdown) << ' ' << static_cast<int>(preferences.record_late) << '\n';
         out.close();
         if (out) {
             std::filesystem::rename(staging, destination, ec);
@@ -915,20 +933,37 @@ void sync_ledger(Time now, bool flush = false) {
     if (!changed && (state.pending_ledger.empty() || (!flush && now < state.ledger_retry_at))) return;
 
     if (changed) {
-        if (!state.preferences.announcements.announce_winner) {
-            for (auto& hosted : state.hosted) {
-                const auto* round = find_hosted_source(hosted.id);
-                if (round && !round->open()) hosted.suppress_result = true;
-            }
+        const auto& settings = state.preferences.announcements;
+        for (auto& hosted : state.hosted) {
+            const auto* round = find_hosted_source(hosted.id);
+            if (!round || round->open()) continue;
+            if (!settings.announce_winner) hosted.suppress_result = true;
+            if (!settings.announce_countdown) hosted.suppress_close = true;
         }
         const auto wall = std::chrono::system_clock::now();
+        const auto sync_round = [&](const Round& round, bool insert) {
+            const auto key = ledger_key(round.id);
+            const auto entry = find_ledger(key);
+            if (entry == state.ledger.end()) {
+                if (!insert) return;
+                const auto elapsed = std::max(Clock::duration::zero(), now - *round.ended_at);
+                const auto ended = std::chrono::duration_cast<std::chrono::seconds>((wall - elapsed).time_since_epoch());
+                state.ledger.insert(state.ledger.begin(), LedgerEntry{key, state.session, ended.count(), round, {}});
+            } else {
+                // Once closed, only the audit log can grow. Keep the original timestamp and any award.
+                if (entry->round.rolls.size() == round.rolls.size() && entry->round.dropped_rolls == round.dropped_rolls) return;
+                entry->round = round;
+            }
+            if (std::find(state.pending_ledger.begin(), state.pending_ledger.end(), key) == state.pending_ledger.end()) {
+                state.pending_ledger.push_back(key);
+            }
+        };
         for (auto it = state.tracker.history().rbegin(); it != state.tracker.history().rend(); ++it) {
-            const auto key = ledger_key(it->id);
-            if (find_ledger(key) != state.ledger.end()) continue;
-            const auto elapsed = std::max(Clock::duration::zero(), now - *it->ended_at);
-            const auto ended = std::chrono::duration_cast<std::chrono::seconds>((wall - elapsed).time_since_epoch());
-            state.ledger.insert(state.ledger.begin(), LedgerEntry{key, state.session, ended.count(), *it, {}});
-            state.pending_ledger.push_back(key);
+            sync_round(*it, true);
+        }
+        // A visible slot can outlive the short history when another range is reused repeatedly.
+        if (state.tracker.history().size() == max_history_rounds) {
+            for (const auto& round : state.tracker.rounds()) if (!round.open()) sync_round(round, false);
         }
         state.observed_history = revision;
     }
@@ -1030,6 +1065,7 @@ const char* roll_status(RollStatus value) {
     if (value == RollStatus::Duplicate) return "Duplicate";
     if (value == RollStatus::Replaced) return "Replaced";
     if (value == RollStatus::Passed) return "Passed";
+    if (value == RollStatus::Late) return "Late";
     return "Counted";
 }
 
@@ -1193,7 +1229,8 @@ int incoming_snapshot(HailstoneOut* out, Time now, std::optional<std::int64_t> k
         output.integer("highest", round.leader.value);
         output.string("highest_player", round.leader.tied ? "Tie" :
             same_character(round.leader.player, state.character) ? "You" : round.leader.player);
-        output.string("standings_source", round.host_closed || !round.notice.token.empty() ? "organizer" : "nearby");
+        const bool organizer_result = (round.host_closed && !round.result_withheld) || !round.notice.token.empty();
+        output.string("standings_source", organizer_result ? "organizer" : "nearby");
         output.string("standing", participant_standing(round));
         output.string("state", participation_name(round.participation));
         output.boolean("open", open);
@@ -1230,6 +1267,7 @@ void emit_announcements(Output& output, bool can_chat, bool clipboard, const Ann
     output.string("award_mode", announcement_mode_name(settings.award_mode));
     output.string("award_channel", announcement_channel_name(settings.award_channel));
     output.boolean("announce_winner", settings.announce_winner);
+    output.boolean("announce_countdown", settings.announce_countdown);
     output.boolean("chat_allowed", can_chat);
     if (previews) {
         output.boolean("clipboard_available", clipboard);
@@ -1328,6 +1366,7 @@ void emit_main_fields(Output& output, bool permitted) {
     output.string("duplicate", duplicate_name(state.preferences.defaults.duplicates));
     output.string("order", order_name(state.preferences.defaults.order));
     output.integer("duration", state.preferences.defaults.duration_seconds);
+    output.boolean("record_late", state.preferences.record_late);
     output.close();
 }
 
@@ -1709,11 +1748,21 @@ int panel_action(void*, const HailstoneArgs* args, HailstoneOut* out) noexcept {
             auto settings = start_mode && start_channel && award_mode && award_channel
                 ? read_announcements(*start_mode, *start_channel, *award_mode, *award_channel) : std::nullopt;
             if (!settings) return action_reply(out, false, "Choose valid announcement modes and channels.");
-            settings->announce_winner = boolean_arg(args, 5).value_or(state.preferences.announcements.announce_winner);
-            if (settings->announce_winner && !state.preferences.announcements.announce_winner) {
+            const auto& previous = state.preferences.announcements;
+            settings->announce_winner = boolean_arg(args, 5).value_or(previous.announce_winner);
+            settings->announce_countdown = boolean_arg(args, 6).value_or(previous.announce_countdown);
+            if ((settings->announce_winner && !previous.announce_winner) ||
+                (settings->announce_countdown && !previous.announce_countdown)) {
                 const auto now = Clock::now();
                 state.tracker.tick(now);
                 sync_ledger(now);
+                if (settings->announce_countdown && !previous.announce_countdown) {
+                    for (auto& hosted : state.hosted) {
+                        if (const auto* round = state.tracker.find(hosted.id)) {
+                            hosted.last_announced = round->remaining_seconds(now).value_or(-1);
+                        }
+                    }
+                }
             }
             state.preferences.announcements = *settings;
             return action_reply(out, true, save_preferences() ? "Announcement settings saved."
@@ -1764,6 +1813,7 @@ int panel_action(void*, const HailstoneArgs* args, HailstoneOut* out) noexcept {
             if (!settings) note("Invalid round defaults.", true);
             else {
                 state.preferences.defaults = *settings;
+                state.preferences.record_late = boolean_arg(args, 4).value_or(state.preferences.record_late);
                 if (save_preferences()) note("Saved round defaults.");
                 else note("Defaults updated for this session.");
             }
@@ -1962,7 +2012,14 @@ HAILSTONE_API int OnPacket(int stream, int direction, HailstonePacket* packet) n
         if (end == name || end == name + 64) return 0;
         const std::string_view player(name, static_cast<std::size_t>(end - name));
         const Range range{static_cast<int>(low), static_cast<int>(high)};
-        (void)state.tracker.ingest(player, range, static_cast<int>(value), now);
+        // Server replies carry bounds but no item. A new incoming round owns its range, even
+        // while a previous local round would still accept late log entries.
+        const bool record_late = state.preferences.record_late &&
+            std::none_of(state.incoming.begin(), state.incoming.end(), [&](const IncomingRound& round) {
+                const bool pending = round.participation == Participation::Rolling && now < round.waiting_until;
+                return round.notice.spec.range == range && (round.open(now) || pending);
+            });
+        (void)state.tracker.ingest(player, range, static_cast<int>(value), now, record_late);
         receive_roll(player, range, static_cast<int>(value), now);
     } catch (...) {}
     return 0;

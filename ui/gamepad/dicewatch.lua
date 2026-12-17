@@ -235,6 +235,7 @@ local function round_draft(defaults)
     label = "", range = "100", range_choice = "100",
     duplicate = defaults.duplicate or "first", order = defaults.order or "high",
     duration = tostring(defaults.duration or 0),
+    record_late = defaults.record_late == true,
   }
 end
 
@@ -250,6 +251,7 @@ local function open_settings(state)
     start_mode = saved.start_mode or "off", start_channel = saved.start_channel or "raid",
     award_mode = saved.award_mode or "off", award_channel = saved.award_channel or "raid",
     announce_winner = saved.announce_winner ~= false,
+    announce_countdown = saved.announce_countdown == true,
   }
   announcement_feedback = nil
 end
@@ -481,7 +483,9 @@ local function roll_row(first, player, value, status, selected, heading)
   clipped_text(x + g.first, text_y, g.width - g.first - g.value - g.status - 2 * g.inset,
     g.line, heading and muted or ink, player)
   draw_text(right - value_width, text_y, heading and muted or (selected and accent or ink), value)
-  if g.status > 0 then clipped_text(right + g.inset * 2, text_y, g.status - g.inset, g.line, muted, status) end
+  if g.status > 0 then
+    clipped_text(right + g.inset * 2, text_y, g.status - g.inset, g.line, status == "Late" and warning or muted, status)
+  end
   rectangle(x, y + g.height - 1, g.width, 1, rule)
   ui.Dummy(g.width, g.step)
 end
@@ -522,9 +526,11 @@ local function roll_table(plugin, round, key, show_heading, scale, width, pagina
       entry.ui_value = tostring(entry.value)
     end
     roll_row(entry.ui_first, entry.player, entry.ui_value, entry.status or "", leading, false)
-    if can_award then
+    if can_award and entry.status ~= "Late" then
       if not entry.ui_award then
         local original = supplied_page and offset + index or index
+        -- The newest roll appears first. Keep an open award menu tied to its original roll.
+        if not ranked then original = (total or #entries) - original + 1 end
         entry.ui_award = "##award-" .. round.key .. "-" .. key .. "-" .. original
       end
       if ui.BeginPopupContextItem(entry.ui_award) then
@@ -710,9 +716,13 @@ local function rules_form(plugin, state, scale)
       pending_start = state.selected or 0
       act(plugin, "start", draft.range, draft.label, draft.duplicate, draft.order, seconds)
     end
-  elseif action_button("Save defaults", state.ready and seconds ~= nil, primary_colors) then
-    act(plugin, "defaults", draft.duplicate, draft.order, seconds)
-    panel = "round"
+  else
+    draft.record_late = ui.Checkbox("Record late rolls for 30s", draft.record_late)
+    ui.TextWrapped("Late rolls appear in the roll log and ledger. They never count toward standings.")
+    if action_button("Save defaults", state.ready and seconds ~= nil, primary_colors) then
+      act(plugin, "defaults", draft.duplicate, draft.order, seconds, draft.record_late)
+      panel = "round"
+    end
   end
 end
 
@@ -757,6 +767,8 @@ local function settings_panel(plugin, state, scale)
   end
   prefs.start_preview, prefs.award_preview = saved.start_preview, saved.award_preview
   announcement_group("When a round opens", "start", prefs, scale)
+  ui.TextDisabled("For rounds opened with Auto-send")
+  prefs.announce_countdown = ui.Checkbox("Announce 20s, 10s and close", prefs.announce_countdown)
   prefs.announce_winner = ui.Checkbox("Announce winner when roll closes", prefs.announce_winner)
   ui.Separator()
   announcement_group("When an award is saved", "award", prefs, scale)
@@ -771,10 +783,11 @@ local function settings_panel(plugin, state, scale)
   ui.Separator()
   local changed = prefs.start_mode ~= saved.start_mode or prefs.start_channel ~= saved.start_channel or
     prefs.award_mode ~= saved.award_mode or prefs.award_channel ~= saved.award_channel or
-    prefs.announce_winner ~= (saved.announce_winner ~= false)
+    prefs.announce_winner ~= (saved.announce_winner ~= false) or
+    prefs.announce_countdown ~= (saved.announce_countdown == true)
   if action_button("Save announcements", changed, primary_colors) then
     local result = act(plugin, "announcements", prefs.start_mode, prefs.start_channel, prefs.award_mode, prefs.award_channel,
-      prefs.announce_winner)
+      prefs.announce_winner, prefs.announce_countdown)
     announcement_feedback = type(result) == "table" and result or { ok = false, message = "Could not save announcements." }
   end
   if announcement_feedback and type(announcement_feedback.message) == "string" and announcement_feedback.message ~= "" then

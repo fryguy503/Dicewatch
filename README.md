@@ -26,6 +26,14 @@ Dicewatch opens one round per exact pair of bounds. A 0–1000 round and a 200�
 - **Settings → Round defaults** sets the timer, winning order, and which roll counts when a player rolls more than once. Each new round starts with those defaults unless you override them in the form.
 - **Ledger** shows the latest 200 completed rounds for this character across play sessions. View and round defaults are saved per character.
 
+### Review late rolls
+
+Under **Settings → Round defaults**, check **Record late rolls for 30s** and choose **Save defaults**. This starts off for every character, including after an upgrade. It works independently of chat announcements.
+
+For 30 seconds after a manual end or timeout, matching rolls appear as **Late** in **Roll log** and the **Ledger** log. They never replace an earlier roll, enter the rankings, change a winner or tie, or appear as a counted roll in chat or the Discord summary. Late rows have no **Award** shortcut. You can still enter a recipient by name in the ledger.
+
+Dicewatch matches server replies by roll range. Only rounds still in the tracker can collect late rolls. Reusing the range starts a fresh round. Dicewatch skips late logging while another announced roll is using those bounds.
+
 ## Join announced rolls
 
 When you receive a Dicewatch opening announcement, **Incoming rolls** shows the item, organizer, range, and any timer. Several announced items can share the window. **Mini** collapses the panel and keeps its entries available. Select a linked item name to open Hailstone's Item Display, including any augments in the original link. Announcements with a plain item name show a plain label.
@@ -55,7 +63,12 @@ Open **Settings → Announcements** to choose what happens when a round opens an
 - **Copy** places the message on your clipboard when the event happens. Copied messages use the item name because Hailstone strips game link delimiters from pasted text. If system clipboard access is unavailable, Dicewatch shows selectable text in the window.
 - **Off** leaves the event quiet.
 
-Round announcements include the item or label, exact `/random` command, winning rule, and timer when set at opening. **Announce winner when roll closes** is on by default for auto-sent openings. Uncheck it to announce the winner yourself, with the opening, timer changes, and award still handled by their existing settings. When the close announcement is off, participants' Incoming rolls follow the announced timer. An early end or an untimed round can stay open on their screens until a newer announcement for those bounds or the notice expires.
+Round announcements include the item or label, exact `/random` command, winning rule, and timer when set at opening. Two options apply to rounds opened with **Auto-send**. Choose **Save announcements** after changing them.
+
+- **Announce 20s, 10s and close** starts off. Turn it on for reminders such as `[Noctivagant Blade] (/random 200 1000) closes in 20s` and the same call at 10 seconds. Each reminder uses the opening channel and the actual time left. A short timer skips thresholds already covered by the opening or a timer change. Ending a round manually also sends a close.
+- **Announce winner when roll closes** keeps its existing setting and defaults to on. With both options on, a single closing line includes the result. Turn off the winner and leave the countdown on for a simple `Loot roll closed for Noctivagant Blade (/random 200 1000).` Participants keep their nearby standings.
+
+With both options off, participants' Incoming rolls follow the announced timer. An early end or an untimed round can stay open on their screens until a newer announcement for those bounds or the notice expires.
 
 An award announcement follows a successful recipient change on a completed round in the current session. It shows the awarded player's counted roll when they have one.
 

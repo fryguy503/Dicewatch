@@ -36,7 +36,7 @@ struct IncomingOpening {
 [[nodiscard]] AnnouncementText incoming_opening_announcement(const Round& round, std::string_view token);
 [[nodiscard]] std::optional<IncomingOpening> parse_incoming_opening(std::string_view body);
 
-enum class RoundNoticeKind { Timer, Closed, Withdrawn, PassRequest, PassDenied };
+enum class RoundNoticeKind { Timer, Closed, ClosedOnly, Withdrawn, PassRequest, PassDenied };
 
 struct RoundNotice {
     RoundNoticeKind kind;
@@ -68,6 +68,8 @@ struct ReferencedNotice {
 };
 
 [[nodiscard]] RollReference roll_reference(const RoundSpec& spec);
+// Reminders are informational. Only an explicit timer change resets a participant's deadline.
+[[nodiscard]] std::optional<std::string> countdown_text(const RollReference& reference, int seconds);
 [[nodiscard]] std::optional<std::string> referenced_notice_text(const ReferencedNotice& notice);
 [[nodiscard]] std::optional<ReferencedNotice> parse_referenced_notice(std::string_view body);
 

@@ -323,6 +323,8 @@ std::optional<std::string> round_notice_text(const RoundNotice& notice) {
     const auto number = std::to_string(notice.round_number);
     const auto reference = std::string(numbered_round_prefix) + number;
     switch (notice.kind) {
+    case RoundNoticeKind::ClosedOnly:
+        return std::nullopt; // Numbered legacy announcements always included a result.
     case RoundNoticeKind::Timer: {
         const auto timer = timer_text(notice.seconds);
         if (!timer) return std::nullopt;
@@ -385,6 +387,13 @@ RollReference roll_reference(const RoundSpec& spec) {
     return {spec.range, announcement_label(spec.label)};
 }
 
+std::optional<std::string> countdown_text(const RollReference& reference, int seconds) {
+    if (!reference.range.valid() || !valid_reference_label(reference.label) ||
+        seconds <= 0 || seconds > max_duration_seconds) return std::nullopt;
+    return "[" + reference.label + "] (/random " + random_bounds(reference.range) + ") closes in " +
+        std::to_string(seconds) + "s";
+}
+
 std::optional<std::string> referenced_notice_text(const ReferencedNotice& notice) {
     const auto& [range, label] = notice.reference;
     if (!range.valid() || !valid_reference_label(label)) return std::nullopt;
@@ -395,6 +404,8 @@ std::optional<std::string> referenced_notice_text(const ReferencedNotice& notice
         if (!timer) return std::nullopt;
         return std::string(referenced_timer_prefix) + reference + *timer;
     }
+    case RoundNoticeKind::ClosedOnly:
+        return std::string(referenced_close_prefix) + reference + '.';
     case RoundNoticeKind::Closed: {
         if (notice.leader_value != -1 && !roll_in_range(range, notice.leader_value)) return std::nullopt;
         const auto result = close_result_text(notice.leader_value, notice.player, notice.tied);
@@ -464,8 +475,14 @@ std::optional<ReferencedNotice> parse_referenced_notice(std::string_view body) {
         }
         break;
     case RoundNoticeKind::Closed:
+        if (body == ".") {
+            notice.kind = RoundNoticeKind::ClosedOnly;
+            return notice;
+        }
         if (remove_prefix(body, ". ") && read_close_result(body, notice.leader_value, notice.player, notice.tied) &&
             (notice.leader_value == -1 || roll_in_range(*range, notice.leader_value))) return notice;
+        break;
+    case RoundNoticeKind::ClosedOnly:
         break;
     case RoundNoticeKind::Withdrawn:
         if (body == ".") return notice;

@@ -84,12 +84,21 @@ bool valid_audit(const Round& round) {
     std::vector<RollStatus> statuses(round.rolls.size(), RollStatus::Counted);
     std::unordered_map<std::string, std::size_t> counted;
     auto previous_time = round.started_at;
+    bool saw_late = false;
     for (std::size_t index = 0; index < round.rolls.size(); ++index) {
         const auto& roll = round.rolls[index];
         if (!valid_text(roll.player, max_player_bytes) || roll.value < round.spec.range.low ||
-            roll.value > round.spec.range.high || roll.received_at < previous_time ||
-            roll.received_at > *round.ended_at) return false;
+            roll.value > round.spec.range.high || roll.received_at < previous_time) return false;
         previous_time = roll.received_at;
+        if (roll.status == RollStatus::Late) {
+            // Rounding both timestamps down to milliseconds can put the last valid roll exactly at the limit.
+            if (roll.received_at < *round.ended_at || !elapsed_milliseconds(round.started_at, roll.received_at) ||
+                roll.received_at - *round.ended_at > late_roll_window) return false;
+            saw_late = true;
+            statuses[index] = RollStatus::Late;
+            continue;
+        }
+        if (saw_late || roll.received_at > *round.ended_at) return false;
         auto player = roll.player;
         for (auto& ch : player) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
         auto [prior, inserted] = counted.emplace(std::move(player), index);
@@ -287,7 +296,7 @@ std::optional<LedgerEntry> decode(std::string_view prefix, std::string_view body
         const auto value = static_cast<int>(input.number(2));
         const auto elapsed = restore_time(input.number(8));
         const auto status = input.number(1);
-        if (!elapsed || status > static_cast<unsigned>(RollStatus::Passed)) return std::nullopt;
+        if (!elapsed || status > static_cast<unsigned>(RollStatus::Late)) return std::nullopt;
         round.rolls.push_back({std::move(player), value, *elapsed, static_cast<RollStatus>(status)});
     }
     if (!input.exhausted() || !valid_entry(entry)) return std::nullopt;

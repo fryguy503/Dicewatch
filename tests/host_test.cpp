@@ -734,6 +734,14 @@ void referenced_incoming_round() {
     channel("Wren", {}, 2, first_result);
     CHECK(!rows().front().boolean("open") && rows().front().string("standings_source") == "organizer" &&
           rows().front().integer("highest") == 812 && rows().back().boolean("open"));
+    dispatch(reply(200, 1100, 900, "Fenwick"));
+    const std::string quiet_close = "Loot roll closed for Primordial Substance (/random 200 1100).";
+    channel("Other", {}, 2, quiet_close);
+    channel("Wren", {}, 15, quiet_close);
+    CHECK(rows().back().boolean("open"));
+    channel("Wren", {}, 2, quiet_close);
+    CHECK(!rows().back().boolean("open") && rows().back().string("standings_source") == "nearby" &&
+          rows().back().integer("highest") == 900 && !rows().back().boolean("can_roll"));
     channel("Wren", {}, 2, opening.with_item_link);
     CHECK(rows().size() == 3 && rows().back().integer("id") != id &&
           rows().back().boolean("can_roll") && rows().back().integer("highest") == -1);
@@ -1137,6 +1145,107 @@ void optional_winner_announcements() {
     CHECK(fake.sent_commands.back() == "/gsay Loot roll closed for Winner enabled (/random 500). Roll winner Trust (369).");
 }
 
+void optional_countdown_and_close() {
+    TestProfile profile;
+    {
+        std::ofstream legacy(profile.directory / "dicewatch-settings.txt", std::ios::binary);
+        legacy << "dicewatch3 best low 30 both 0 send group off raid 0\n";
+    }
+    FakeHost fake(profile.directory);
+    fake.capabilities |= HAILSTONE_CAP_CHAT;
+    fake.in_group = true;
+    fake.initialize();
+    fake.command("/dicewatch");
+    const auto initial = fake.model();
+    CHECK(!initial.at("announcements").boolean("announce_countdown") && !initial.at("defaults").boolean("record_late"));
+    CHECK(!initial.at("announcements").boolean("announce_winner") && initial.at("defaults").integer("duration") == 30);
+    fake.command("/itemroll", "500 Quiet");
+    fake.action({std::string("end"), fake.model().integer("selected")});
+    const auto set = [&](bool winner, bool countdown) {
+        CHECK(fake.value("action", {std::string("announcements"), std::string("send"), std::string("group"),
+                                    std::string("off"), std::string("raid"), winner, countdown}).boolean("ok"));
+    };
+    set(false, true);
+    OnPulse();
+    CHECK(fake.sent_commands.size() == 1); // Do not revive an earlier quiet close.
+    fake.shutdown();
+    fake.initialize();
+    fake.command("/itemroll", "200-1000 " + stock_item_link("Noctivagant Blade"));
+    CHECK(fake.model().at("announcements").boolean("announce_countdown"));
+    CHECK(!fake.model().at("announcements").boolean("announce_winner"));
+    CHECK(!fake.model().at("defaults").boolean("record_late"));
+    dispatch(reply(200, 1000, 510, "Wren"));
+    OnPulse();
+    CHECK(fake.sent_commands.size() == 2);
+    fake.action({std::string("end"), fake.model().integer("selected")});
+    OnPulse();
+    OnPulse();
+    CHECK(fake.sent_commands.size() == 3 &&
+          fake.sent_commands.back() == "/gsay Loot roll closed for Noctivagant Blade (/random 200 1000).");
+    fake.shutdown();
+    fake.initialize();
+    fake.command("/dicewatch");
+    set(true, true);
+    fake.command("/itemroll", "500 Blade");
+    dispatch(reply(0, 500, 300, "Wren"));
+    fake.action({std::string("end"), fake.model().integer("selected")});
+    OnPulse();
+    CHECK(fake.sent_commands.size() == 5 &&
+          fake.sent_commands.back() == "/gsay Loot roll closed for Blade (/random 500). Roll winner Wren (300).");
+}
+
+void optional_late_rolls() {
+    using namespace dicewatch;
+    TestProfile profile;
+    FakeHost fake(profile.directory);
+    fake.initialize();
+    fake.command("/itemroll", "500 Quiet");
+    const auto initial = fake.model();
+    CHECK(!initial.at("announcements").boolean("announce_countdown") && !initial.at("defaults").boolean("record_late"));
+    fake.action({std::string("end"), initial.integer("selected")});
+    dispatch(reply(0, 500, 410, "Wren"));
+    CHECK(fake.model().at("current").integer("total") == 0);
+    const auto late = [&](bool enabled) {
+        fake.action({std::string("defaults"), std::string("best"), std::string("high"), std::int64_t(0), enabled});
+    };
+    late(true);
+    fake.shutdown();
+    fake.initialize();
+    fake.command("/itemroll", "500 Blade");
+    CHECK(fake.model().at("defaults").boolean("record_late") && !fake.model().at("announcements").boolean("announce_countdown"));
+    dispatch(reply(0, 500, 300, "Wren"));
+    fake.action({std::string("end"), fake.model().integer("selected")});
+    const auto closed = fake.model().at("current");
+    const auto key = closed.string("key");
+    CHECK(fake.value("action", {std::string("award"), key, std::string("Wren")}).boolean("ok"));
+    const auto revision = fake.model().integer("ledger_revision");
+    dispatch(reply(0, 500, 490, "Wren"));
+    dispatch(reply(0, 500, 500, "Fenwick"));
+    OnPulse();
+    const auto updated = fake.model();
+    CHECK(updated.integer("ledger_revision") > revision);
+    CHECK(updated.at("current").string("summary") == closed.string("summary"));
+    CHECK(updated.at("current").at("log").items.front().string("status") == "Late");
+    CHECK(updated.at("current").integer("counted") == 1 && updated.at("current").integer("total") == 3);
+    const auto report = fake.value("raid_summary", {closed.string("session")});
+    CHECK(std::get<std::string>(report.items.at(0).value).find("Fenwick") == std::string::npos);
+    late(false);
+    dispatch(reply(0, 500, 460, "Vael"));
+    late(true);
+    Tracker other;
+    const auto incoming = other.start(*parse_itemroll("500 Gem").spec, {}, Clock::now());
+    channel("Bryn", {}, 2, referenced_opening_announcement(*other.find(incoming.id)).plain);
+    dispatch(reply(0, 500, 420, "Orla"));
+    CHECK(fake.model().at("current").integer("total") == 3 && fake.sent_commands.empty());
+    fake.shutdown();
+    fake.initialize();
+    fake.command("/dicewatch");
+    const auto entry = fake.value("ledger", {key}).at("selected");
+    CHECK(entry.string("recipient") == "Wren" && entry.string("date") == closed.string("date"));
+    CHECK(entry.at("ranked").items.size() == 1 && entry.at("ranked").items.front().integer("value") == 300);
+    CHECK(entry.at("log").items.size() == 3 && entry.at("log").items.front().string("status") == "Late");
+}
+
 void linked_announcement_delivery() {
     TestProfile profile;
     FakeHost fake(profile.directory);
@@ -1193,6 +1302,8 @@ int main() {
         loot_ledger_survives_relog();
         announcement_settings_and_delivery();
         optional_winner_announcements();
+        optional_countdown_and_close();
+        optional_late_rolls();
         linked_announcement_delivery();
         incoming_participant_round();
         conditional_incoming_views();

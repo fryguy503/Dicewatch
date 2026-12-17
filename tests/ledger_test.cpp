@@ -125,6 +125,37 @@ void roundtrip() {
     CHECK(cleared.entries[1].recipient.empty());
 }
 
+void late_audit() {
+    Profile profile;
+    auto entry = fixture();
+    entry.recipient = "Talia";
+    auto& round = entry.round;
+    const auto end = *round.ended_at + 800us;
+    round.ended_at = end;
+    round.rolls.push_back({"Trust", 200, end, RollStatus::Late});
+    round.rolls.push_back({"Guest", 200, end + 30s - 100us, RollStatus::Late});
+    CHECK(save_ledger_entry(profile.path, entry).empty());
+    const auto loaded = load_ledger(profile.path);
+    CHECK(loaded.error.empty() && loaded.entries.size() == 1);
+    const auto& saved = loaded.entries.front();
+    CHECK(saved.recipient == "Talia" && saved.round.rolls.size() == 6);
+    CHECK(saved.round.rolls[4].status == RollStatus::Late && saved.round.rolls.back().status == RollStatus::Late);
+    CHECK(saved.round.rolls.back().received_at == *saved.round.ended_at + 30s);
+    const auto ranked = saved.round.standings();
+    CHECK(ranked.size() == 2 && ranked[0].player == "talia" && ranked[1].value == 330);
+    CHECK(save_ledger_entry(profile.path, saved).empty());
+
+    auto& last = round.rolls.back();
+    last.received_at = end + 30s + 1ms;
+    CHECK(!save_ledger_entry(profile.path, entry).empty());
+    last.received_at = end;
+    last.status = RollStatus::Counted;
+    CHECK(!save_ledger_entry(profile.path, entry).empty());
+    round.rolls.pop_back();
+    round.rolls.back().received_at = end - 1ms;
+    CHECK(!save_ledger_entry(profile.path, entry).empty());
+}
+
 void validation() {
     Profile profile;
     CHECK(valid_ledger_session(session) && valid_ledger_session(other_session));
@@ -270,6 +301,7 @@ void capacity_and_concurrent_creates() {
 int main() {
     try {
         roundtrip();
+        late_audit();
         validation();
         damage_and_safe_paths();
         capacity_and_concurrent_creates();

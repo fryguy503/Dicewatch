@@ -1,5 +1,8 @@
 -- SPDX-License-Identifier: MIT
 local root = assert(arg[1], "Pass the Dicewatch source folder")
+local winner = "Announce winner when roll closes"
+local countdown = "Announce 20s, 10s and close"
+local late = "Record late rolls for 30s"
 local checks = 0
 local function check(value, message)
   checks = checks + 1
@@ -25,7 +28,12 @@ local function fixture(pack, modern_bridge, render)
   }
   if render then
     state.announcements = { start_mode = "send", start_channel = "group", award_mode = "send", award_channel = "say" }
+    state.defaults = { duplicate = "best", order = "low", duration = 30 }
     state.saves = {}
+    ui.InputTextFlags = tokens
+    ui.InputText = function(_, value) return value end
+    ui.DrawText = function(_, _, _, _, _, _, text) state.drawn[text] = true end
+    ui.BeginPopupContextItem = function(id) state.popups[#state.popups + 1] = id end
     ui.GetContentRegionAvail = function() return 480 end
     ui.ButtonFlags = { EnableNav = 4 }
     ui.InvisibleButton = function(label) return label == state.click end
@@ -39,9 +47,8 @@ local function fixture(pack, modern_bridge, render)
       return state.click == label and not state.disabled
     end
     ui.Checkbox = function(label, value)
-      check(label == "Announce winner when roll closes", "Wrong winner announcement label")
-      state.checkbox_value = value
-      if state.toggle then return not value end
+      state.checkboxes[label] = value
+      if state.toggle == label then return not value end
       return value
     end
     setmetatable(ui, { __index = function() return noop end })
@@ -55,9 +62,14 @@ local function fixture(pack, modern_bridge, render)
       if render and action == "announcements" then
         local values = table.pack(known, ...)
         state.saves[#state.saves + 1] = values
-        state.announcements.announce_winner = values[5]
+        state.announcements.announce_winner, state.announcements.announce_countdown = values[5], values[6]
         state.revision = state.revision + 1
         return { ok = true, message = "Announcement settings saved." }
+      elseif render and action == "defaults" then
+        state.saved_defaults = table.pack(known, ...)
+        state.defaults.record_late = state.saved_defaults[4]
+        state.revision = state.revision + 1
+        return
       end
       check(action == "incoming", "Unexpected action in an idle callback")
       state.incoming[#state.incoming + 1] = known
@@ -77,7 +89,8 @@ local function fixture(pack, modern_bridge, render)
         "Unexpected model request")
       if known == state.revision then return false end
       return { open = state.mask & 1 ~= 0, revision = state.revision, selected = 0,
-        announcements = state.announcements }
+        announcements = state.announcements, ready = state.ready, defaults = state.defaults,
+        current = state.current, view = state.view }
     end
   end
   local hs = { UI = { chat = { Link = function(slot, message, data)
@@ -90,6 +103,7 @@ local function fixture(pack, modern_bridge, render)
   assert(loadfile(root .. "/ui/" .. pack .. "/dicewatch.lua", "t", setmetatable({ ui = ui, hs = hs }, { __index = _G })))()
   function state.frame(time)
     state.now, state.visible, state.buttons = time, {}, {}
+    state.checkboxes, state.drawn, state.popups = {}, {}, {}
     windows["Dicewatch Incoming Rolls"]()
     windows.Dicewatch()
   end
@@ -168,22 +182,58 @@ for _, pack in ipairs({"modern", "gamepad"}) do
   local settings = fixture(pack, true, true)
   settings.mask, settings.click = 1, "Settings"
   settings.frame(1)
-  check(settings.checkbox_value == true, "Missing saved winner setting did not default to on")
+  check(settings.checkboxes[winner] == true and settings.checkboxes[countdown] == false,
+    "Older settings must default the winner on and the countdown off")
   settings.click = "Save announcements"
   settings.frame(1.25)
   check(#settings.saves == 0, "Unchanged winner setting enabled Save")
-  settings.toggle = true
+  settings.toggle = winner
   settings.frame(1.5)
   local saved = settings.saves[1]
-  check(saved and saved.n == 5 and saved[1] == "send" and saved[2] == "group" and
-    saved[3] == "send" and saved[4] == "say" and saved[5] == false,
+  check(saved and saved.n == 6 and saved[1] == "send" and saved[2] == "group" and
+    saved[3] == "send" and saved[4] == "say" and saved[5] == false and saved[6] == false,
     "Turning off the winner announcement did not save false with the other settings intact")
-  settings.toggle, settings.click = false, "Settings"
+  settings.toggle, settings.click = nil, "Settings"
   settings.frame(1.75)
-  check(settings.checkbox_value == false, "Turning off the winner announcement was lost when reopening Settings")
-  settings.toggle, settings.click = true, "Save announcements"
+  check(settings.checkboxes[winner] == false, "Turning off the winner announcement was lost when reopening Settings")
+  settings.toggle, settings.click = countdown, "Save announcements"
   settings.frame(2)
-  check(settings.saves[2] and settings.saves[2][5] == true, "Turning on the winner announcement did not save true")
+  check(settings.saves[2] and settings.saves[2][5] == false and settings.saves[2][6] == true,
+    "Turning on the countdown did not preserve the disabled winner announcement")
+  settings.toggle, settings.click = nil, "Settings"
+  settings.frame(2.25)
+  check(settings.checkboxes[countdown] == true, "Reopening Settings lost the countdown")
+  settings.toggle, settings.click = winner, "Save announcements"
+  settings.frame(2.5)
+  check(settings.saves[3] and settings.saves[3][5] == true and settings.saves[3][6] == true,
+    "Turning on the winner announcement did not preserve the countdown")
+  settings.toggle, settings.click = nil, "Round defaults##settings"
+  settings.frame(2.75)
+  check(settings.checkboxes[late] == false, "Late roll recording must default to off")
+  settings.toggle, settings.click = late, "Save defaults"
+  settings.frame(3)
+  local defaults = settings.saved_defaults
+  check(defaults and defaults.n == 4 and defaults[1] == "best" and defaults[2] == "low" and
+    defaults[3] == 30 and defaults[4] == true, "Saving late rolls lost the other defaults")
+  settings.toggle, settings.click = nil, "Settings"
+  settings.frame(3.25)
+  check(settings.checkboxes[late] == true, "Reopening Settings lost the late roll preference")
+  settings.toggle, settings.click = late, "Save defaults"
+  settings.frame(3.5)
+  check(settings.saved_defaults[4] == false, "Could not turn off late roll recording")
+
+  local log = fixture(pack, true, true)
+  log.mask, log.view = 1, "log"
+  log.current = { closed = true, key = "crown", status = "Ended", label = "Crown", low = 0, high = 500,
+    total = 1, counted = 1, log_total = 1, log_page = 1, log = {{player = "Wren", value = 351, status = "Counted"}} }
+  log.frame(1)
+  local original = log.popups[1]
+  log.revision = log.revision + 1
+  log.current.total, log.current.log_total = 2, 2
+  log.current.log = {{player = "Trust", value = 460, status = "Late"}, {player = "Wren", value = 351, status = "Counted"}}
+  log.frame(1.25)
+  check(log.drawn.Late and original and #log.popups == 1 and log.popups[1] == original,
+    "Late rolls must be labeled, offer no award action, and leave the original award menu in place")
 end
 
 print("Dicewatch UI PASS " .. checks .. " checks")

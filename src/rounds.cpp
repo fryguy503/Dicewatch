@@ -237,25 +237,45 @@ StartResult Tracker::start(RoundSpec spec, Settings settings, Time now) {
     return {next_id_++, {}};
 }
 
-bool Tracker::ingest(std::string_view player, Range range, int value, Time now) {
+bool Tracker::ingest(std::string_view player, Range range, int value, Time now, bool record_late) {
     tick(now);
     if (value < range.low || value > range.high || player != trim(player) || !valid_text(player, max_player_bytes)) {
         return false;
     }
     auto round = std::find_if(rounds_.begin(), rounds_.end(), [&](const Round& candidate) {
-        return candidate.open() && candidate.spec.range == range;
+        return candidate.spec.range == range;
     });
     if (round == rounds_.end() || now < round->started_at) return false;
     auto& rolls = round->rolls;
-    if (std::any_of(rolls.begin(), rolls.end(), [&](const Roll& entry) {
+    const bool late = !round->open();
+    auto saved = history_.end();
+    if (late) {
+        const auto end = *round->ended_at;
+        if (!record_late || now < end || (end <= Time::max() - late_roll_window && now >= end + late_roll_window) ||
+            (!rolls.empty() && now < rolls.back().received_at)) return false;
+        // A reused range belongs to its new round. Only mirror the current slot's audit in history.
+        saved = std::find_if(history_.begin(), history_.end(), [&](const Round& entry) {
+            return entry.id == round->id;
+        });
+    } else if (std::any_of(rolls.begin(), rolls.end(), [&](const Roll& entry) {
             return entry.status == RollStatus::Passed && same_player(entry.player, player);
         })) return false;
     if (round->rolls.size() >= max_rolls_per_round) {
         if (round->dropped_rolls < std::numeric_limits<std::size_t>::max()) {
             ++round->dropped_rolls;
+            if (saved != history_.end()) saved->dropped_rolls = round->dropped_rolls;
+            if (late) ++history_revision_;
             ++revision_;
         }
         return false;
+    }
+
+    if (late) {
+        rolls.push_back({std::string(player), value, now, RollStatus::Late});
+        if (saved != history_.end()) saved->rolls.push_back(rolls.back());
+        ++history_revision_;
+        ++revision_;
+        return true;
     }
 
     const auto previous = std::find_if(rolls.begin(), rolls.end(), [&](const Roll& entry) {

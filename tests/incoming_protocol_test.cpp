@@ -220,6 +220,7 @@ void referenced_notices() {
     };
     check({RoundNoticeKind::Timer, reference, 20}, "Loot roll for " + label + " now ends in 20 seconds.");
     check({RoundNoticeKind::Timer, reference}, "Loot roll for " + label + " now has no time limit.");
+    check({RoundNoticeKind::ClosedOnly, reference}, "Loot roll closed for " + label + ".");
     check({RoundNoticeKind::Closed, reference}, "Loot roll closed for " + label + ". No eligible rolls.");
     check({RoundNoticeKind::Closed, reference, -1, 938, "Wren"}, "Loot roll closed for " + label + ". Roll winner Wren (938).");
     check({RoundNoticeKind::Closed, reference, -1, 734, {}, true}, "Loot roll closed for " + label + ". Roll tie at 734.");
@@ -231,6 +232,12 @@ void referenced_notices() {
           "Please withdraw my roll of 0 for Gem (/random 1).");
 
     const auto safe = roll_reference({{0, 1100}, "  Gem (/random 43); ${Me.Name}  ", std::nullopt});
+    CHECK(countdown_text(reference, 20) == "[Primordial Substance (Shimmering)] (/random 200 1100) closes in 20s");
+    CHECK(countdown_text({{0, 500}, "Blade"}, 10) == "[Blade] (/random 500) closes in 10s");
+    CHECK(chat_command(AnnouncementChannel::Raid, *countdown_text(safe, 19)));
+    CHECK(!parse_referenced_notice(*countdown_text(reference, 10)));
+    CHECK(!countdown_text(reference, 0) && !countdown_text(reference, 3601));
+    CHECK(!countdown_text({{0, 500}, "Gem; /say"}, 10));
     const auto text = referenced_notice_text({RoundNoticeKind::Timer, safe, 1});
     CHECK(text && chat_command(AnnouncementChannel::Raid, *text));
     CHECK(parse_referenced_notice(*text)->reference == safe);

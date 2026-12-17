@@ -22,6 +22,7 @@ inline constexpr std::size_t max_player_bytes = 64;
 inline constexpr std::size_t max_rolls_per_round = 1024;
 inline constexpr std::size_t max_round_slots = 16;
 inline constexpr std::size_t max_history_rounds = 24;
+inline constexpr auto late_roll_window = std::chrono::seconds(30);
 
 struct Range {
     int low = 0;
@@ -33,7 +34,7 @@ struct Range {
 
 enum class DuplicatePolicy { First, Best, Last };
 enum class WinnerOrder { High, Low };
-enum class RollStatus { Counted, Duplicate, Replaced, Passed };
+enum class RollStatus { Counted, Duplicate, Replaced, Passed, Late };
 enum class EndReason { Manual, Timed };
 
 struct Settings {
@@ -102,7 +103,7 @@ struct Round {
 class Tracker {
 public:
     [[nodiscard]] StartResult start(RoundSpec spec, Settings settings, Time now);
-    [[nodiscard]] bool ingest(std::string_view player, Range range, int value, Time now);
+    [[nodiscard]] bool ingest(std::string_view player, Range range, int value, Time now, bool record_late = false);
     [[nodiscard]] bool withdraw(RoundId id, std::string_view player, Time now);
     [[nodiscard]] bool end(RoundId id, Time now);
     [[nodiscard]] bool set_timer(RoundId id, int seconds, Time now);

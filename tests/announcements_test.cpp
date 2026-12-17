@@ -17,6 +17,7 @@ using namespace std::chrono_literals;
 void options() {
     const AnnouncementSettings defaults;
     CHECK(defaults.start_mode == AnnouncementMode::Off && defaults.award_mode == AnnouncementMode::Off);
+    CHECK(!defaults.announce_countdown && defaults.announce_winner);
     CHECK(defaults.start_channel == AnnouncementChannel::Raid && defaults.award_channel == AnnouncementChannel::Raid);
     for (const auto mode : {AnnouncementMode::Off, AnnouncementMode::Copy, AnnouncementMode::Send}) {
         CHECK(parse_announcement_mode(announcement_mode_name(mode)) == mode);
@@ -28,6 +29,28 @@ void options() {
     CHECK(!parse_announcement_mode("SEND") && !parse_announcement_mode("paste"));
     CHECK(!parse_announcement_channel("/rsay") && !parse_announcement_channel("ooc"));
     CHECK(!chat_command(static_cast<AnnouncementChannel>(47), "Loot roll"));
+}
+
+void countdowns() {
+    Tracker tracker;
+    const auto now = Time{} + 1s;
+    const auto opened = tracker.start({{0, 500}, "Blade", {}}, {DuplicatePolicy::First, WinnerOrder::High, 30}, now);
+    const auto& round = *tracker.find(opened.id);
+    int announced = round.settings.duration_seconds;
+    const auto pulse = [&](Time at) {
+        const int left = round.remaining_seconds(at).value_or(-1);
+        if (!countdown_due(announced, left)) return 0;
+        announced = left;
+        return left;
+    };
+    CHECK(!pulse(now + 9999ms));
+    CHECK(pulse(now + 10s) == 20);
+    CHECK(!pulse(now + 10100ms) && !pulse(now + 19s));
+    CHECK(pulse(now + 20s) == 10);
+    CHECK(!pulse(now + 21s) && !pulse(now + 30s));
+    CHECK(!countdown_due(20, 20) && !countdown_due(10, 10) && !countdown_due(5, 4));
+    CHECK(!countdown_due(30, -1) && !countdown_due(30, 0));
+    CHECK(countdown_due(30, 8) && !countdown_due(8, 8)); // One update after a delayed pulse.
 }
 
 void starting() {
@@ -167,6 +190,7 @@ void tagged_chat_validation() {
 int main() {
     try {
         options();
+        countdowns();
         starting();
         awarding();
         text_and_dispatch();
